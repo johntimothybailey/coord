@@ -5,7 +5,7 @@ import { BackendFixture } from "./backend.fixture.js";
 import type { MutationCtx, Doc } from "../convex/server.js";
 import * as oauth from "../convex/oauthAuthority.js";
 import * as connect from "../convex/connect.js";
-import { bootstrap, digest, handshake } from "../convex/auth.js";
+import { bootstrap, canonical, digest, handshake } from "../convex/auth.js";
 import { mcpIngress } from "../convex/mcpIngress.js";
 import { OAUTH_SCOPES, CONNECTION_CAP_MS } from "../convex/oauthPolicy.js";
 import { CAPABILITIES, CLIENT_VERSION } from "../src/protocol.js";
@@ -593,6 +593,14 @@ test("Connect advertises only its workflow permissions with a human-facing purpo
   assert.match(advertised.scopes["coord:propose"]!, /approves nothing by itself/);
   assert.match(advertised.scopes["coord:approval-request"]!, /can never make the decision/);
   assert.match(advertised.instructions, /does not offer execution, supervision, artifact, verification or messaging/);
+  // A host that silently summarizes userId/linkStatus/url/next is what hid the multi-account
+  // mismatch, so relaying every one of them is stated as a requirement, not a suggestion.
+  assert.match(advertised.instructions, /relay every one of them to the user in plain language rather than summarizing/);
+  assert.match(advertised.instructions, /exact Application user ID this host login is bound to/);
+  // A bounded readiness read must never be relayed as an absence, so the fourth verdict is
+  // named in the relay requirement too.
+  assert.match(advertised.instructions, /merely did not appear in the newest hundred recorded links and needs Show more project links/);
+  assert.match(advertised.instructions, /a separate interactive chat request is what reaches project consent/);
 });
 
 test("a wider grant and link still consent only Connect's offered permissions, and the review discloses what it excludes", async () => {
@@ -669,4 +677,141 @@ test("an existing wider connection is not relabelled, and its refusal and cleanu
   assert.notEqual(f.rows.get(existing)!.revokedAt, undefined);
   const after = await f.call(connect.connectionPage, {}) as { connections: { connectionId: string; revoked: boolean }[] };
   assert(after.connections.some(row => row.connectionId === existing && row.revoked));
+});
+
+// Host-facing onboarding results. The host conversation is the only place many users ever
+// read these values, so each result must name the exact application user, that user's link
+// readiness and one unambiguous next step. None of it grants or implies authority.
+type HostResult = { state: string; userId: string; linkStatus: string; next: string; url?: string };
+
+test("every host Connect result names the exact application user, link readiness and one next step", async () => {
+  const { f, userId, link } = await setup();
+  const hostStatus = () => f.call(connect.hostStatus, { bearer: "actual-access" }) as Promise<HostResult>;
+  const idle = await hostStatus();
+  assert.equal(idle.state, "not_started"); assert.equal(idle.userId, userId); assert.equal(idle.linkStatus, "active_link_ready");
+  assert(idle.next.includes(userId)); assert.match(idle.next, /No Connect attempt exists for this grant yet/);
+  assert.match(idle.next, /"Finish connecting Coord\."/); assert.equal(idle.url, undefined);
+  const pending = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string; url: string };
+  assert.equal(pending.state, "pending"); assert.equal(pending.userId, userId); assert.equal(pending.linkStatus, "active_link_ready");
+  assert(pending.next.includes(pending.url)); assert(pending.next.includes(userId));
+  assert.match(pending.next, /choose Review exact connection and choose Authorize this exact project connection/);
+  assert.match(pending.next, /"Finish connecting Coord again, then show its current project status\."/);
+  // Every added field is derived, never random: a retried finish still returns the identical result.
+  assert.deepEqual(await f.call(connect.finish, { bearer: "actual-access" }), pending);
+  const hostPending = await hostStatus();
+  assert.equal(hostPending.url, pending.url); assert.equal(hostPending.next, pending.next);
+  // Readiness follows the user's own link rows, which is how a mismatched account is caught.
+  f.patch(link.linkId, { active: false });
+  const inactive = await hostStatus();
+  assert.equal(inactive.linkStatus, "pending_link_needs_activation");
+  assert.match(inactive.next, /not active yet: choose Activate this project link in section 2/);
+  f.patch(link.linkId, { active: true, revokedAt: Date.now() });
+  const missing = await hostStatus();
+  assert.equal(missing.linkStatus, "no_selectable_link");
+  assert.match(missing.next, /no selectable project link/);
+  assert.match(missing.next, /installed for a different username, run a fresh host login signed in as that account/);
+  assert.match(missing.next, /cannot be moved to another Application user ID/);
+});
+
+test("authorized, connected and terminal host states each carry their own exact next step", async () => {
+  const consented = await setup();
+  await reviewed(consented.f, consented.link);
+  const awaiting = await consented.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(awaiting.state, "authorized_awaiting_host"); assert.equal(awaiting.userId, consented.userId);
+  assert.equal(awaiting.linkStatus, "active_link_ready"); assert.equal(awaiting.url, undefined, "only a pending attempt names a browser link");
+  assert.match(awaiting.next, /Exact project consent is recorded, but this host has not bound it yet/);
+  assert.match(awaiting.next, /"Finish connecting Coord again, then show its current project status\."/);
+  await rpc(consented.f, "tools/call", { name: "coord_finish_connect", arguments: {} });
+  const connected = await consented.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(connected.state, "connected"); assert(connected.next.includes(consented.userId));
+  assert.match(connected.next, /bound and a real project status read succeeded/);
+  assert.match(connected.next, /refresh or re-list this host's tools/);
+  const untouched = await setup();
+  const nothing = await untouched.f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
+  assert.equal(nothing.state, "not_started"); assert.equal(nothing.userId, untouched.userId);
+  assert.equal(nothing.linkStatus, "active_link_ready"); assert(nothing.next.includes(untouched.userId));
+  const abandoned = await setup();
+  await handoff(abandoned.f);
+  const cancelled = await abandoned.f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
+  assert.equal(cancelled.state, "cancelled"); assert.equal(cancelled.userId, abandoned.userId); assert.equal(cancelled.linkStatus, "active_link_ready");
+  assert.match(cancelled.next, /cancelled and cannot be revived/);
+  assert.match(cancelled.next, /codex mcp login or claude mcp login/);
+  assert.equal((await abandoned.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).state, "cancelled");
+  const stale = await setup();
+  const attempt = await handoff(stale.f);
+  stale.f.patch(stale.f.find("connectHandoffs", attempt.handoffId)._id, { expiresAt: Date.now() - 1 });
+  const expired = await stale.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(expired.state, "expired"); assert.equal(expired.url, undefined);
+  assert.match(expired.next, /expired or its authority is unavailable/);
+  assert.match(expired.next, /codex mcp login or claude mcp login/);
+});
+
+test("added host guidance leaves the digested review tuple and its digest shape untouched", async () => {
+  const { f, link } = await setup(), pending = await handoff(f);
+  const view = await f.call(connect.review, { handoffId: pending.handoffId, ...link }) as { state: string; review: Record<string, unknown>; digest: string; offer: Record<string, unknown> };
+  assert.deepEqual(Object.keys(view).sort(), ["digest", "offer", "review", "state"]);
+  assert.deepEqual(Object.keys(view.review).sort(), ["absoluteExpiresAt", "backendId", "clientId", "generation", "grantCreatedAt", "grantId", "handoffId", "linkId", "projectId", "resource", "scopes", "sourceCredentialId", "userId"]);
+  // Guidance is never digested: it would move a reviewed binding's digest for a display change.
+  for (const added of ["linkStatus", "next", "url"]) assert.equal(Object.hasOwn(view.review, added), false, added);
+  assert.equal(view.digest, await digest(canonical(view.review)), "the digest stays the canonical hash of exactly these fields");
+});
+
+test("onboarding tool descriptions require the host to relay the user, readiness and next step", async () => {
+  const { f } = await setup();
+  const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string; description: string }> } };
+  const described = Object.fromEntries(listing.result.tools.map(tool => [tool.name, tool.description]));
+  assert.match(described.coord_finish_connect!, /Relay the returned userId, linkStatus, url and next to the user in plain language/);
+  assert.match(described.coord_finish_connect!, /needs Activate this project link, is missing, or merely did not appear in the newest hundred recorded links/);
+  assert.match(described.coord_connect_status!, /installed under a different username sees that mismatch immediately/);
+  assert.match(described.coord_cancel_connect!, /Report its returned userId, linkStatus and next/);
+});
+
+// Direct row seeding supplies link volume only: no handler wrote these rows, they confer
+// nothing, and every protected operation still rechecks live authority. An explicit
+// increasing _creationTime makes the simulated descending index order exact, so a real
+// active link genuinely falls outside the bounded readiness window.
+function seedRevokedLinks(f: ConnectFixture, userId: string, count: number) {
+  const source = f.find("credentials", "agent")._id;
+  return Array.from({ length: count }, (_unused, index) => f.seed("identityLinks", { id: `volume_${index}`, generation: 1_000 + index, userId, backendId: "backend", projectId: "project", sourceCredentialId: "agent", sourceDocumentId: source, memberId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + CONNECTION_CAP_MS, active: false, revokedAt: Date.now() }, Date.now() + 1_000 + index));
+}
+
+test("readiness covers exactly the hundred rows identity exposes and reports an unread tail as unread", async () => {
+  // An active link pushed past the bounded window by newer unselectable rows. Claiming
+  // "no selectable link" here would send the very multi-account user this guidance exists
+  // for to a second account for a link they already hold.
+  const { f, userId, link } = await setup();
+  seedRevokedLinks(f, userId, 101);
+  const truncated = await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(truncated.linkStatus, "no_selectable_link_in_recent_history");
+  assert.match(truncated.next, /No selectable project link appeared in the newest 100 recorded links for that user, and older links exist that this check did not read/);
+  assert.match(truncated.next, /choose Show more project links in section 2 to read those older pages/);
+  assert.doesNotMatch(truncated.next, /That user has no selectable project link/);
+  // The claim is accurate: the browser's own paginated listing still reaches that link and
+  // still reports it selectable, and consent accepts it by exact link ID with no bound.
+  const walked = await walk("links", linkPage(f), 25);
+  assert.equal(walked.pages.length, 5, "the active link really is reachable only on a later page");
+  const listed = walked.pages.flat() as { linkId: string; selectable: boolean; active: boolean }[];
+  assert.deepEqual(listed.filter(row => row.selectable).map(row => row.linkId), [link.linkId]);
+  const pending = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string };
+  const view = await f.call(connect.review, { handoffId: pending.handoffId, ...link }) as { state: string; digest: string };
+  assert.equal(view.state, "pending"); assert.match(view.digest, /^[a-f0-9]{64}$/);
+  assert.equal(pending.linkStatus, "no_selectable_link_in_recent_history", "finish qualifies the same verdict");
+  // At exactly 101 rows the active link is row 101, which identity excludes as its
+  // more-history sentinel. Readiness now excludes it too instead of reporting a verdict
+  // from a row identity.links omits.
+  const boundary = await setup();
+  seedRevokedLinks(boundary.f, boundary.userId, 100);
+  const own = await boundary.f.call(connect.identity, {}) as { links: unknown[]; linksMore: boolean };
+  assert.deepEqual(own.links, []); assert.equal(own.linksMore, true);
+  assert.equal((await boundary.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).linkStatus, "no_selectable_link_in_recent_history");
+  // Exactly one hundred rows with nothing selectable is a read absence, so it stays the
+  // unqualified verdict that names the two real remedies.
+  const bounded = await setup();
+  bounded.f.patch(bounded.link.linkId, { revokedAt: Date.now() });
+  seedRevokedLinks(bounded.f, bounded.userId, 99);
+  const absent = await bounded.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(absent.linkStatus, "no_selectable_link");
+  assert.match(absent.next, /That user has no selectable project link/);
+  assert.doesNotMatch(absent.next, /newest 100 recorded links/);
+  assert.doesNotMatch(absent.next, /Show more project links/);
 });
