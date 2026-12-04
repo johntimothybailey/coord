@@ -35,7 +35,7 @@ const selector = (card: Element, key: "connectionId" | "linkId") => String((JSON
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
-async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; review?: () => Promise<unknown>; finish?: () => Promise<unknown>; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
+async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; review?: () => Promise<unknown>; finish?: () => Promise<unknown>; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [];
@@ -45,7 +45,8 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   // Page rows always carry an explicit selectability verdict; links classify on it alone.
   const link = { linkId: "link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, selectable: true };
   const connection = { connectionId: "connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
-  let state = "pending", nativeCalls = 0, failPage: Section | null = null;
+  let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false;
+  const copied: string[] = [];
   // Each section is an independent list of pages served by connect:linkPage /
   // connect:connectionPage. identity serves no page and no cursor at all.
   const pageOf = (key: Section, cursor: unknown) => {
@@ -57,7 +58,9 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   const credential = { id: "public-key-id", rawId: new Uint8Array([1, 2]).buffer, response: { clientDataJSON: new Uint8Array([3]).buffer, attestationObject: new Uint8Array([4]).buffer, authenticatorData: new Uint8Array([5]).buffer, signature: new Uint8Array([6]).buffer, userHandle: null, getTransports: () => ["internal"] } };
   install("window", { isSecureContext: true, addEventListener() {}, removeEventListener() {} });
   install("PublicKeyCredential", class {});
-  install("navigator", { credentials: { create: async () => { nativeCalls++; return options.nativeNull ? null : credential; }, get: async () => { nativeCalls++; return options.nativeNull ? null : credential; } } });
+  // Only an opted-in fixture exposes a Clipboard API, so the absent-clipboard path this
+  // page must degrade through is the default here.
+  install("navigator", { credentials: { create: async () => { nativeCalls++; return options.nativeNull ? null : credential; }, get: async () => { nativeCalls++; return options.nativeNull ? null : credential; } }, ...(options.clipboard ? { clipboard: { writeText: async (value: string) => { copied.push(value); } } } : {}) });
   install("document", { getElementById: (id: string) => elements.get(id), querySelectorAll: () => all.filter(element => element.tag === "button"), createElement: (tag: string) => { const element = new Element(tag); all.push(element); return element; } });
   install("sessionStorage", storage); install("history", { replaceState: (_a: unknown, _b: unknown, value: string) => history.push(value) });
   install("location", { origin: site, pathname: "/connect", search: query, assign: (value: string) => navigation.push(value) });
@@ -91,11 +94,15 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       // Revocation marks the exact record the caller named, as the backend does, and deletes
       // nothing: a revoked connection stays listed as a tombstone on the next page read.
       case "oauthAuthority:revokeConnection": { if (args.connectionId === connection.connectionId) connection.revoked = true; for (const page of options.listing?.connections ?? []) for (const row of page) if (row.connectionId === args.connectionId) row.revoked = true; value = { revoked: true }; break; }
-      case "connect:status": value = { state }; break;
+      // failStatus reproduces the live refusal: currentConnection refuses a revoked row, so
+      // connect:status stops returning any state for the handoff bound to it.
+      case "connect:status": { if (failStatus) throw new Error("Synthetic refused handoff"); value = { state }; break; }
       case "connect:review": value = options.review ? await options.review() : { state, review: { handoffId: args.handoffId, grantId: "grant", userId: "public-user", clientId: "client", resource: backend.replace(".cloud", ".site") + "/mcp", grantCreatedAt: Date.now() - 1_000, backendId: "backend", projectId: "project", sourceCredentialId: "agent", linkId: "link", generation: 1, scopes: ["coord:read"], absoluteExpiresAt: connection.absoluteExpiresAt }, digest: "d".repeat(64) }; break;
       case "connect:complete": state = "authorized_awaiting_host"; value = { state, projectId: "project", absoluteExpiresAt: connection.absoluteExpiresAt }; break;
       case "connect:cancel": state = "cancelled"; value = { state }; break;
-      case "mcpConsent:getAuthRequest": value = { kind: "redirect", clientId: "client", clientName: "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: "pending" }; break;
+      // authRequest "absent" is the unavailable/expired selector; any other value is the
+      // authoritative status this page must report rather than assume.
+      case "mcpConsent:getAuthRequest": value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
       case "mcpConsent:authorize": value = { redirectUrl: "http://127.0.0.1:1234/callback?code=private-code-canary&state=private-state-canary" }; break;
       default: throw new Error("Unexpected fixture RPC " + payload.path);
     }
@@ -104,7 +111,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   const get = (id: string) => elements.get(id)!;
   await startConnect();
   const submit = async () => { get("signin-form").onsubmit!({ preventDefault() {} }); await until(() => !get("login").disabled); };
-  return { get, calls, storage, navigation, history, all, link, connection, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, submit, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
+  return { get, calls, storage, navigation, history, all, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, submit, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
 }
 
 test("Connect routes derive public origins, preserve security headers and version fixed assets without changing approval routes", async () => {
@@ -146,6 +153,7 @@ test("browser confirms account creation, activates exact own link, reviews bindi
     for (const field of ["grantId", "userId", "resource", "generation", "digest"]) assert.match(f.get("binding").textContent, new RegExp(field));
     assert.match(f.get("binding-boundary").textContent || connectHtml, /no human approval authority/);
     f.get("complete").onclick!(); await until(() => f.get("status").textContent.includes("awaiting the host")); assert.doesNotMatch(f.get("status").textContent, /^Connected/);
+    assert.match(f.get("handoff-note").textContent, /return to your interactive host chat session \(Codex or Claude Code\) and ask "Finish connecting Coord again, then show its current project status\."/);
     assert.deepEqual(f.calls.find(call => call.path === "connect:complete")?.args, { handoffId: "a".repeat(64), linkId: "link", generation: 1, digest: "d".repeat(64) });
     f.setState("connected"); f.get("refresh").onclick!(); await until(() => f.get("status").textContent.startsWith("Connected:"));
     assert.deepEqual(f.history, ["/connect"]); assert(!JSON.stringify([...f.storage.items]).includes("must-not-store"));
@@ -447,4 +455,275 @@ test("listed link rows that are not selectable never claim that no project link 
     assert.equal(cards(empty.get("links")).length, 0);
     assert.match(empty.get("link-note").textContent, /No project link exists/);
   } finally { empty.restore(); }
+});
+
+test("the page numbers every Connect step and explains that each username has its own user ID", () => {
+  for (const heading of ["1. Sign in", "2. Project access", "3. Authorize host OAuth login", "4. Confirm exact project connection"])
+    assert.ok(connectHtml.includes(`<h2>${heading}</h2>`), heading);
+  // The superseded unnumbered and misnumbered headings must not survive anywhere.
+  assert.equal(connectHtml.includes("<h2>Agent authorization request</h2>"), false);
+  assert.equal(connectHtml.includes("<h2>3. Confirm exact project connection</h2>"), false);
+  assert.match(connectHtml, /Each username has its own Application user ID/);
+  for (const id of ["step-progress", "copy-user-id", "copy-note", "oauth-note"]) assert.match(connectHtml, new RegExp(`id="${id}"`), id);
+  // Return to the requesting client stays an explicit button click, never an automatic redirect.
+  assert.match(connectHtml, /<button id="return-client" type="button" hidden>Return to the requesting client<\/button>/);
+});
+
+test("Copy user ID copies the public identifier and degrades where no clipboard exists", async () => {
+  const absent = await browser();
+  try {
+    absent.get("username").value = "no-clipboard"; await absent.submit(); await absent.submit();
+    assert.match(absent.get("step-progress").textContent, /Connect takes four steps/);
+    assert.match(absent.get("step-progress").textContent, /No agent request or handoff is open/);
+    absent.get("copy-user-id").onclick!(); await until(() => !!absent.get("copy-note").textContent);
+    assert.match(absent.get("copy-note").textContent, /did not allow copying/);
+    assert.deepEqual(absent.copied, []);
+  } finally { absent.restore(); }
+  const present = await browser("", { clipboard: true });
+  try {
+    present.get("username").value = "with-clipboard"; await present.submit(); await present.submit();
+    present.get("copy-user-id").onclick!(); await until(() => present.copied.length === 1);
+    assert.deepEqual(present.copied, ["public-user"]);
+    assert.match(present.get("copy-note").textContent, /public identifier, not a credential/);
+    // Only the displayed public ID is ever copied; no session value is reachable from here.
+    assert(!present.copied.some(value => /private-refresh-canary|fixture.access.signature/.test(value)));
+  } finally { present.restore(); }
+});
+
+test("an OAuth decision is restated in #oauth-summary and numbers the login-exit and chat steps", async () => {
+  const f = await browser("?request=mcp_req_fixture", { existing: true });
+  try {
+    f.get("username").value = "approving"; await f.submit(); await f.submit();
+    assert.match(f.get("oauth-note").textContent, /only authenticates the requesting host client for Application user ID public-user/);
+    assert.match(f.get("oauth-note").textContent, /project link is not active yet/);
+    assert.match(f.get("step-progress").textContent, /continue with step 3 below/);
+    f.get("oauth-approve").onclick!(); await until(() => !f.get("return-client").hidden);
+    // The summary no longer leaves the pre-decision server status on screen.
+    assert.match(content(f.get("oauth-summary")), /Request status approved — click Return to the requesting client below/);
+    assert.doesNotMatch(content(f.get("oauth-summary")), /Request status pending/);
+    const note = f.get("oauth-note").textContent;
+    assert.match(note, /\(1\) Choose Return to the requesting client below now/);
+    assert.match(note, /codex mcp login or claude mcp login is still blocked/);
+    assert.match(note, /exit back to your shell prompt/);
+    assert.match(note, /\(2\) Then, at that shell prompt, start an interactive host chat session \(run codex or claude\) and ask "Finish connecting Coord\."/);
+    assert.match(note, /Do not type that question into the waiting mcp login command/);
+    // No authorization code or state reaches the DOM through the restated decision.
+    assert(!f.all.some(element => /private-code-canary|private-state-canary/.test(element.textContent)));
+  } finally { f.restore(); }
+});
+
+test("an OAuth request for an account with no selectable link warns inline before approval", async () => {
+  const f = await browser("?request=mcp_req_fixture", { existing: true, listing: { links: [[]] } });
+  try {
+    f.get("username").value = "other-account"; await f.submit(); await f.submit();
+    const note = f.get("oauth-note").textContent;
+    assert.match(note, /Application user ID public-user has no selectable project link/);
+    assert.match(note, /an OAuth grant stays bound to the user who approved it/);
+    assert.match(f.get("step-progress").textContent, /Section 2 lists no selectable project link for Application user ID public-user/);
+    f.get("oauth-deny").onclick!(); await until(() => !f.get("return-client").hidden);
+    assert.match(f.get("oauth-note").textContent, /receives that denial, completes its local callback and exits back to your shell prompt/);
+  } finally { f.restore(); }
+});
+
+test("the pending handoff note names the exact next click for each link availability", async () => {
+  const f = await browser("?handoff=" + "d".repeat(64));
+  try {
+    f.get("username").value = "pending-link"; await f.submit(); await f.submit();
+    assert.match(f.get("handoff-note").textContent, /not active yet. Choose Activate this project link in section 2 above/);
+    f.get("links").children[0]!.children.find(child => child.tag === "button")!.onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
+    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below, choose Review exact connection, then choose Authorize this exact project connection/);
+    f.get("review").onclick!(); await until(() => !f.get("complete").hidden);
+    assert.match(f.get("handoff-note").textContent, /Compare the project, backend, agent access source and absolute deadline, then choose Authorize this exact project connection/);
+  } finally { f.restore(); }
+  const none = await browser("?handoff=" + "d".repeat(64), { listing: { links: [[]] } });
+  try {
+    none.get("username").value = "no-link"; await none.submit(); await none.submit();
+    const note = none.get("handoff-note").textContent;
+    assert.match(note, /Application user ID public-user has no selectable project link, so there is nothing to authorize here yet/);
+    assert.match(note, /Install and activate an owner link plan for this exact ID/);
+    assert.match(note, /start a fresh host mcp login signed in as that account/);
+    assert.equal(none.get("project-choice").children.length, 0);
+  } finally { none.restore(); }
+});
+
+test("disconnecting this tab's own handoff connection clears the stale Connected note without failing the page", async () => {
+  const f = await browser("?handoff=" + "e".repeat(64));
+  try {
+    f.get("username").value = "self-disconnect"; await f.submit(); await f.submit();
+    f.setState("connected"); f.get("refresh").onclick!(); await until(() => f.get("handoff-note").textContent.startsWith("Connected:"));
+    // From here connect:status refuses this handoff, exactly as the backend does once
+    // currentConnection refuses the revoked row the handoff is bound to.
+    f.setFailStatus(true);
+    control(f.get("connection-list"), "Disconnect this exact connection")!.onclick!();
+    await until(() => /no longer active for Coord/.test(f.get("handoff-note").textContent));
+    assert.doesNotMatch(f.get("handoff-note").textContent, /Connected/);
+    for (const id of ["review", "project-choice", "cancel", "complete", "binding-summary", "binding-details"]) assert.equal(f.get(id).hidden, true, id);
+    // The confirmed disconnect still reports its own outcome, and nothing claims uncertainty.
+    assert.match(f.get("status").textContent, /revoked tombstone/);
+    assert.doesNotMatch(f.get("status").textContent, /Outcome uncertain/);
+    // A later refresh keeps every other section rendered rather than aborting on the refusal.
+    const before = f.calls.length;
+    f.get("refresh").onclick!();
+    await until(() => f.calls.slice(before).some(call => call.path === "connect:connectionPage") && /no longer active for Coord/.test(f.get("status").textContent));
+    await until(() => !f.get("refresh").disabled);
+    assert.equal(cards(f.get("links")).length, 1, "a refused handoff read never clears the other sections");
+    assert.match(f.get("link-note").textContent, /Activate the exact pending generation|choose an active link below/);
+    assert.doesNotMatch(f.get("status").textContent, /Outcome uncertain/);
+  } finally { f.restore(); }
+});
+
+// Guidance in sections 3 and 4 is derived from the link rows rendered so far, so a later
+// link-page read must rewrite it. The two directions are asserted separately: a reveal
+// that makes a project selectable, and a failure that clears one.
+const activeRow = (linkId: string) => ({ linkId, generation: 2, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: true, selectable: true });
+
+test("Show more project links rewrites the open OAuth and handoff notes once a project becomes selectable", async () => {
+  const f = await browser("?handoff=" + "1".repeat(64) + "&request=mcp_req_fixture", { existing: true, listing: { links: [[], [activeRow("late-link")]] } });
+  try {
+    f.get("username").value = "late-link"; await f.submit(); await f.submit();
+    assert.match(f.get("handoff-note").textContent, /has no selectable project link, so there is nothing to authorize here yet/);
+    assert.match(f.get("handoff-note").textContent, /More project link pages are unread/);
+    assert.match(f.get("oauth-note").textContent, /has no selectable project link, so step 4 would have nothing to bind/);
+    assert.match(f.get("step-progress").textContent, /Section 2 lists no selectable project link/);
+    control(f.get("links"), "Show more project links")!.onclick!();
+    await until(() => f.get("project-choice").children.length === 1 && !f.get("refresh").disabled);
+    // Every surface is rewritten, and the now-false unread-pages sentence is gone everywhere.
+    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below, choose Review exact connection, then choose Authorize this exact project connection/);
+    assert.doesNotMatch(f.get("handoff-note").textContent, /More project link pages are unread|nothing to authorize here yet/);
+    assert.match(f.get("step-progress").textContent, /Section 2 lists an active project link for this account/);
+    assert.doesNotMatch(f.get("step-progress").textContent, /More project link pages are unread/);
+    assert.match(f.get("oauth-note").textContent, /only authenticates the requesting host client/);
+    assert.doesNotMatch(f.get("oauth-note").textContent, /Warning/);
+    assert.equal(f.get("review").hidden, false); assert.equal(f.get("project-choice").hidden, false);
+    assert.equal(control(f.get("links"), "Show more project links"), undefined);
+    // The revealed link is the one the page actually offers, so Review really resolves it.
+    f.get("review").onclick!(); await until(() => !f.get("complete").hidden);
+  } finally { f.restore(); }
+});
+
+test("a failed link page withdraws the project controls and never leaves a note naming them", async () => {
+  const f = await browser("?handoff=" + "2".repeat(64) + "&request=mcp_req_fixture", { existing: true, listing: { links: [[activeRow("first-link")], [activeRow("second-link")]] } });
+  try {
+    f.get("username").value = "cleared-links"; await f.submit(); await f.submit();
+    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below/);
+    assert.equal(f.get("review").hidden, false);
+    f.setFailPage("links");
+    control(f.get("links"), "Show more project links")!.onclick!();
+    await until(() => !!control(f.get("links"), "Reload project links"));
+    // A listing that failed is unread, not empty: nothing claims a link is absent, nothing
+    // sends the human to a second account, and no withdrawn control is named.
+    assert.match(f.get("handoff-note").textContent, /No project is selectable here while that listing is unread/);
+    assert.match(f.get("handoff-note").textContent, /nothing here claims a link is absent/);
+    assert.doesNotMatch(f.get("handoff-note").textContent, /Choose your Authorized project|Review exact connection|another username/);
+    assert.match(f.get("oauth-note").textContent, /Warning: The project link listing could not be read/);
+    assert.doesNotMatch(f.get("oauth-note").textContent, /has no selectable project link/);
+    assert.match(f.get("step-progress").textContent, /The project link listing could not be read/);
+    assert.doesNotMatch(f.get("step-progress").textContent, /lists no selectable project link/);
+    for (const id of ["review", "project-choice", "complete", "binding-summary", "binding-details"]) assert.equal(f.get(id).hidden, true, id);
+    assert.equal(f.get("cancel").hidden, false, "cancelling the pending attempt never depended on a link");
+    // Recovery re-reads page one and restores exactly what that page supports.
+    f.setFailPage(null);
+    control(f.get("links"), "Reload project links")!.onclick!();
+    await until(() => f.get("project-choice").children.length === 1 && !f.get("refresh").disabled);
+    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below/);
+    assert.equal(f.get("review").hidden, false);
+  } finally { f.restore(); }
+});
+
+test("the step callout describes what each selector's own read reported, not what the URL supplied", async () => {
+  const absent = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "absent" });
+  try {
+    absent.get("username").value = "request-absent"; await absent.submit(); await absent.submit();
+    assert.match(absent.get("step-progress").textContent, /unavailable or expired, so step 3 cannot be completed here/);
+    assert.doesNotMatch(absent.get("step-progress").textContent, /continue with step 3 below/);
+  } finally { absent.restore(); }
+  const settled = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "expired" });
+  try {
+    settled.get("username").value = "request-expired"; await settled.submit(); await settled.submit();
+    assert.match(settled.get("step-progress").textContent, /no longer pending — it reports expired — so step 3 cannot be allowed or denied here/);
+    assert.doesNotMatch(settled.get("step-progress").textContent, /continue with step 3 below/);
+  } finally { settled.restore(); }
+  for (const terminal of ["cancelled", "expired"] as const) {
+    const f = await browser("?handoff=" + "3".repeat(64), { existing: true });
+    try {
+      f.setState(terminal);
+      f.get("username").value = "handoff-" + terminal; await f.submit(); await f.submit();
+      assert.match(f.get("step-progress").textContent, /The project handoff on this page is no longer available, so step 4 cannot be completed with it/, terminal);
+      assert.doesNotMatch(f.get("step-progress").textContent, /continue with step 4 below/, terminal);
+    } finally { f.restore(); }
+  }
+  // A still-usable handoff is described by its own state rather than lumped in as open.
+  const awaiting = await browser("?handoff=" + "4".repeat(64), { existing: true });
+  try {
+    awaiting.setState("authorized_awaiting_host");
+    awaiting.get("username").value = "handoff-awaiting"; await awaiting.submit(); await awaiting.submit();
+    assert.match(awaiting.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
+    awaiting.setState("connected"); awaiting.get("refresh").onclick!();
+    await until(() => /Step 4 is complete for this handoff/.test(awaiting.get("step-progress").textContent));
+  } finally { awaiting.restore(); }
+  // A local decision settles the request immediately, without waiting for another read,
+  // and its numbered return instructions then survive a later link-page read: once Return
+  // to the requesting client is rendered, no listing read may replace that note.
+  const decided = await browser("?request=mcp_req_fixture", { existing: true, listing: { links: [[activeRow("decided-first")], [activeRow("decided-second")]] } });
+  try {
+    decided.get("username").value = "request-decided"; await decided.submit(); await decided.submit();
+    assert.match(decided.get("step-progress").textContent, /continue with step 3 below/);
+    decided.get("oauth-deny").onclick!(); await until(() => !decided.get("return-client").hidden);
+    assert.match(decided.get("step-progress").textContent, /no longer pending — it reports denied/);
+    control(decided.get("links"), "Show more project links")!.onclick!();
+    await until(() => decided.get("project-choice").children.length === 2 && !decided.get("refresh").disabled);
+    assert.match(decided.get("oauth-note").textContent, /receives that denial, completes its local callback and exits back to your shell prompt/);
+    assert.doesNotMatch(decided.get("step-progress").textContent, /continue with step 3 below/);
+  } finally { decided.restore(); }
+});
+
+// A local decision recorded in this tab is an outcome the human already saw confirmed, so a
+// later link-page read may add rows but must never rewrite it back to a pre-decision prompt
+// or re-render a control that decision retired. The two decisions are asserted separately,
+// and the status a server supplies is read inside those sentences, so it is escaped there too.
+test("a later link page keeps a reviewed binding and a confirmed authorization instead of retracting either", async () => {
+  const handoff = (digit: string) => digit.repeat(64);
+  const reviewed = await browser("?handoff=" + handoff("5"), { existing: true, listing: { links: [[activeRow("reviewed-link")], [activeRow("appended-link")]] } });
+  try {
+    reviewed.get("username").value = "reviewed-then-page"; await reviewed.submit(); await reviewed.submit();
+    reviewed.get("review").onclick!(); await until(() => !reviewed.get("complete").hidden);
+    const note = reviewed.get("handoff-note").textContent;
+    assert.match(note, /This exact connection is displayed below/);
+    control(reviewed.get("links"), "Show more project links")!.onclick!();
+    await until(() => reviewed.get("project-choice").children.length === 2 && !reviewed.get("refresh").disabled);
+    // The appended page adds a row and nothing else: the reviewed binding keeps its note,
+    // its exact record and its Authorize button.
+    assert.equal(reviewed.get("handoff-note").textContent, note, "an appended link page never replaces a post-review note");
+    assert.doesNotMatch(reviewed.get("handoff-note").textContent, /Choose your Authorized project below/);
+    for (const id of ["complete", "binding-summary", "binding-boundary", "binding-details", "review", "project-choice"]) assert.equal(reviewed.get(id).hidden, false, id);
+    // What survived is still the exact page-one binding, not the row the append introduced.
+    reviewed.get("complete").onclick!(); await until(() => reviewed.get("status").textContent.includes("awaiting the host"));
+    assert.deepEqual(reviewed.calls.find(call => call.path === "connect:complete")?.args, { handoffId: handoff("5"), linkId: "reviewed-link", generation: 2, digest: "d".repeat(64) });
+  } finally { reviewed.restore(); }
+  const authorized = await browser("?handoff=" + handoff("6"), { existing: true, listing: { links: [[activeRow("bound-link")], [activeRow("later-link")]] } });
+  try {
+    authorized.get("username").value = "authorized-then-page"; await authorized.submit(); await authorized.submit();
+    authorized.get("review").onclick!(); await until(() => !authorized.get("complete").hidden);
+    authorized.get("complete").onclick!(); await until(() => authorized.get("status").textContent.includes("awaiting the host"));
+    const note = authorized.get("handoff-note").textContent;
+    assert.match(note, /Project authorized; awaiting the host/);
+    assert.match(authorized.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
+    control(authorized.get("links"), "Show more project links")!.onclick!();
+    await until(() => authorized.get("project-choice").children.length === 2 && !authorized.get("refresh").disabled);
+    // Nothing here may say the authorization still has to happen, and no control the
+    // authorize click retired may come back.
+    assert.equal(authorized.get("handoff-note").textContent, note, "an appended link page never retracts a confirmed authorization");
+    assert.match(authorized.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
+    assert.doesNotMatch(authorized.get("step-progress").textContent, /continue with step 4 below/);
+    for (const id of ["review", "project-choice", "complete", "cancel"]) assert.equal(authorized.get(id).hidden, true, id);
+  } finally { authorized.restore(); }
+  // The authoritative status is still quoted verbatim, so the control and format characters
+  // in it are escaped in the sentences that quote it, as they already are in record fields.
+  const hostile = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "exp\u0000ir\u200bed" });
+  try {
+    hostile.get("username").value = "hostile-status"; await hostile.submit(); await hostile.submit();
+    assert.match(hostile.get("oauth-note").textContent, /already exp\\u0000ir\\u200bed, so there is nothing to allow or deny here/);
+    assert.match(hostile.get("step-progress").textContent, /it reports exp\\u0000ir\\u200bed —/);
+    for (const id of ["step-progress", "oauth-note", "oauth-summary", "status"]) assert.doesNotMatch(content(hostile.get(id)), /[\p{Cc}\p{Cf}]/u, id);
+  } finally { hostile.restore(); }
 });

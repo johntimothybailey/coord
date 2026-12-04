@@ -98,6 +98,61 @@ function linkRow(link: Doc<"identityLinks">) {
 function connectionRow(connection: Doc<"mcpConnections">) {
   return { connectionId: connection._id, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, revoked: connection.revokedAt !== undefined, expired: connection.absoluteExpiresAt <= Date.now() };
 }
+// Read-only classification of what this user's own link rows currently permit, for host
+// guidance only. It is never consulted as authority: every protected operation still
+// rechecks the exact current grant, link, membership, source and cap at fresh server time.
+// It reads the same bounded non-failing range identity uses, so listing volume cannot
+// refuse it or lock a host out.
+//
+// The verdict covers exactly the newest 100 rows identity exposes; the 101st row is only
+// the "older history exists" sentinel, never a row a verdict is derived from. Beyond that
+// bound this cannot see an older active link that connect:linkPage still paginates to and
+// that connect.review/connect.complete still accept by exact linkId, so an unread tail is
+// reported as unread rather than as an absence. Asserting "no link" there would send
+// exactly the multi-account user this guidance exists for to a second account for a link
+// they already have.
+export type LinkStatus = "active_link_ready" | "pending_link_needs_activation" | "no_selectable_link" | "no_selectable_link_in_recent_history";
+async function linkReadiness(ctx: QueryCtx | MutationCtx, userId: Doc<"users">["_id"]): Promise<LinkStatus> {
+  const rows = await ownLinkRows(ctx, userId);
+  let pending = false;
+  for (const link of rows.slice(0, 100)) {
+    if (!await selectableLink(ctx, link)) continue;
+    if (link.active) return "active_link_ready";
+    pending = true;
+  }
+  if (pending) return "pending_link_needs_activation";
+  return rows.length > 100 ? "no_selectable_link_in_recent_history" : "no_selectable_link";
+}
+const connectPageUrl = () => `${new URL(oauthResource()).origin}/connect`;
+const handoffUrl = (id: string) => `${connectPageUrl()}?handoff=${id}`;
+const CONNECT_RETRY_PROMPT = '"Finish connecting Coord again, then show its current project status."';
+const CONNECT_START_PROMPT = '"Finish connecting Coord."';
+// Plain-language, deterministic next step for whichever host is relaying it. Every state
+// names the exact Application user ID this grant belongs to, that user's link readiness,
+// and one unambiguous human action. A multi-account mismatch is therefore reported at the
+// first host call rather than discovered as an empty project list in the browser.
+function linkGuidance(linkStatus: LinkStatus, browseUrl: string) {
+  if (linkStatus === "active_link_ready") return `That user has an active project link ready to select.`;
+  if (linkStatus === "pending_link_needs_activation") return `That user has a project link that is not active yet: choose Activate this project link in section 2 of the Connect page first.`;
+  if (linkStatus === "no_selectable_link_in_recent_history") return `No selectable project link appeared in the newest 100 recorded links for that user, and older links exist that this check did not read. Open ${browseUrl} and choose Show more project links in section 2 to read those older pages: an older active link may still be selectable there. If none is, install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account.`;
+  return `That user has no selectable project link. Either install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account: an OAuth grant stays bound to the user who approved it and cannot be moved to another Application user ID.`;
+}
+// A pending step carries its browser URL structurally, so no call site can reach the
+// pending wording without one and "Open undefined in a browser" cannot be written.
+type HostStep = { state: "pending"; url: string } | { state: "not_started" | "authorized_awaiting_host" | "connected" | "cancelled" | "expired" };
+function hostNext(step: HostStep, userId: Doc<"users">["_id"], linkStatus: LinkStatus): string {
+  const account = `This host login is bound to Coord Application user ID ${userId}.`;
+  const link = linkGuidance(linkStatus, step.state === "pending" ? step.url : connectPageUrl());
+  const fresh = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
+  if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 choose the Authorized project, choose Review exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
+  if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
+  if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, refresh or re-list this host's tools, or restart its connection.`;
+  if (step.state === "cancelled") return `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;
+  if (step.state === "expired") return `${account} ${link} This Connect attempt expired or its authority is unavailable. ${fresh}`;
+  return `${account} ${link} No Connect attempt exists for this grant yet. Ask ${CONNECT_START_PROMPT} in an interactive host chat session to open a protected browser handoff for this exact user.`;
+}
+// One place builds the discriminated step, so a pending state and its URL cannot drift apart.
+const hostStep = (state: HostStep["state"], url: string): HostStep => state === "pending" ? { state, url } : { state };
 // Deliberately does not paginate: a reactive query journal is one opaque value per
 // query function, so only one .paginate() per function is safe, and identity already
 // reads two tables. A bounded non-failing read also preserves the pre-repair first
@@ -193,32 +248,47 @@ export const finish = internalMutation({ args: { bearer: v.string() }, handler: 
     handoff = await ctx.db.get(rowId);
   }
   if (!handoff || handoff.userId !== access.user._id || handoff.clientId !== access.grant.clientId || handoff.resource !== access.grant.resource || handoff.grantCreatedAt !== access.grant._creationTime) fail("UNAUTHORIZED", "Connect attempt mismatch");
-  return { state: stateOf(handoff), handoffId: handoff.id, url: `${new URL(oauthResource()).origin}/connect?handoff=${handoff.id}`, expiresAt: handoff.expiresAt };
+  // Deterministic additions only: the same inputs produce the same userId, linkStatus and
+  // next, so a lost reply retried against an unchanged link state still returns an
+  // identical result and this mutation stays idempotent.
+  const state = stateOf(handoff), linkStatus = await linkReadiness(ctx, access.user._id), url = handoffUrl(handoff.id);
+  return { state, handoffId: handoff.id, url, expiresAt: handoff.expiresAt, userId: access.user._id, linkStatus, next: hostNext(hostStep(state, url), access.user._id, linkStatus) };
 } });
 export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
+  const linkStatus = await linkReadiness(ctx, access.user._id);
+  const account = { userId: access.user._id, linkStatus };
   const handoff = await ctx.db.query("connectHandoffs").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
   if (!handoff) {
     const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
-    if (!connection) return { state: "not_started" as const };
+    if (!connection) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, linkStatus) };
     const valid = await currentConnection(ctx, connection);
-    if (!valid.connection.rootCredentialId) return { state: "authorized_awaiting_host" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt };
+    if (!valid.connection.rootCredentialId) return { state: "authorized_awaiting_host" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "authorized_awaiting_host" }, access.user._id, linkStatus) };
     await authenticate(ctx, connectIdentity(args.bearer, connection, access.grant._id), ["agent"], "projects.status");
-    return { state: "connected" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt };
+    return { state: "connected" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "connected" }, access.user._id, linkStatus) };
   }
   await handoffGrant(ctx, handoff);
   if (handoff.state === "completed") {
     const valid = await currentConnection(ctx, await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", handoff.grantId)).unique());
     if (stateOf(handoff) === "connected") await authenticate(ctx, connectIdentity(args.bearer, valid.connection, access.grant._id), ["agent"], "projects.status");
   }
-  return { state: stateOf(handoff), handoffId: handoff.id, expiresAt: handoff.expiresAt };
+  // The browser URL is reported only while this attempt can still be authorized, so no
+  // state names a link that would refuse the human who opened it.
+  const state = stateOf(handoff), step = hostStep(state, handoffUrl(handoff.id));
+  return { state, handoffId: handoff.id, expiresAt: handoff.expiresAt, ...account, ...(step.state === "pending" ? { url: step.url } : {}), next: hostNext(step, access.user._id, linkStatus) };
 } });
 export const hostCancel = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
+  const linkStatus = await linkReadiness(ctx, access.user._id);
+  const account = { userId: access.user._id, linkStatus };
   const handoff = await ctx.db.query("connectHandoffs").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
-  if (!handoff) return { state: "not_started" as const };
-  if (stateOf(handoff) === "pending") await ctx.db.patch(handoff._id, { state: "cancelled" });
-  return { state: stateOf(handoff) === "pending" ? "cancelled" as const : stateOf(handoff) };
+  if (!handoff) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, linkStatus) };
+  // Classified once: the patch leaves this in-memory document untouched, so the reported
+  // state is the pre-patch verdict mapped to cancelled, exactly as before.
+  const current = stateOf(handoff);
+  if (current === "pending") await ctx.db.patch(handoff._id, { state: "cancelled" });
+  const state = current === "pending" ? "cancelled" as const : current;
+  return { state, ...account, next: hostNext({ state }, access.user._id, linkStatus) };
 } });
 export const confirmStatus = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
