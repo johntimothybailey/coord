@@ -3,7 +3,7 @@ import type { HttpRouter } from "convex/server";
 import type { McpUser, ToolCtx } from "@convex-dev/mcp";
 import { httpRouter, httpActionGeneric, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
-import { boundedMcpClientInfo } from "../src/protocol.js";
+import { CAPABILITIES, CLIENT_VERSION, PROTOCOL_VERSION, boundedMcpClientInfo } from "../src/protocol.js";
 import { components, internal } from "./_generated/api.js";
 import { identityArgs } from "./authArgs.js";
 import { connectIdentity } from "./connect.js";
@@ -11,27 +11,48 @@ import { CONNECT_OFFERED_SCOPES, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE } 
 import { repositoryMemorySource } from "./schema.js";
 
 const { token: _token, oauthBearer: _bearer, ...requestArgs } = identityArgs;
+// The bound project operations take no identity boilerplate. backendId/projectId are
+// optional because the server already knows this grant's bound target and a host cannot
+// discover those IDs from anywhere; requestId is optional because a host with no
+// idempotency key of its own should not have to invent one in Coord's format. The
+// first-party wire handshake (protocolVersion/clientVersion/capabilities) is not on this
+// surface at all: capability names such as run-grants-v1 are compatibility markers, not
+// permissions, and asking a host to declare them reads to the host as an escalation
+// request. Direct Convex callers still send and are still checked on all three.
+const projectArgs = { backendId: v.optional(v.string()), projectId: v.optional(v.string()), requestId: v.optional(v.string()) };
 function bearerFrom(request: Request): string | undefined {
   const value = request.headers.get("Authorization")?.match(/^Bearer\s+(\S+)$/i)?.[1];
   return value && value.length <= 4096 ? value : undefined;
 }
-function toolsFor(bearer: string | undefined) {
+function toolsFor(bearer: string | undefined, bound?: { backendId: string; projectId: string }) {
   const forward = (ctx: ToolCtx, name: string, args: Record<string, unknown>, kind: "query" | "mutation") => {
     // The request-local closure never accepts identity claims from McpUser or
     // tool args as authority. The actual domain transaction verifies this bearer.
     const payload = { ...args, token: "", oauthBearer: bearer };
     return kind === "query" ? ctx.runQuery(makeFunctionReference<"query">(name), payload as never) : ctx.runMutation(makeFunctionReference<"mutation">(name), payload as never);
   };
+  // Defaults only. An explicitly supplied backendId or projectId is forwarded exactly as
+  // given, so naming the wrong target still fails closed on bearerActor's own mismatch
+  // refusal rather than being silently redirected at this connection's bound project.
+  // The supplied default is itself only a default: the domain transaction re-verifies the
+  // bearer against that exact connection, so nothing here can widen authority.
+  const project = (ctx: ToolCtx, name: string, args: Record<string, unknown>, kind: "query" | "mutation") => {
+    const backendId = args.backendId ?? bound?.backendId, projectId = args.projectId ?? bound?.projectId;
+    if (typeof backendId !== "string" || typeof projectId !== "string") throw new Error("This grant has no bound project connection. Finish connecting Coord first.");
+    // A generated request ID makes each call its own request; a host that wants an
+    // idempotent retry keeps supplying its own and replays against the identical payload.
+    return forward(ctx, name, { ...args, backendId, projectId, requestId: args.requestId ?? crypto.randomUUID(), protocolVersion: PROTOCOL_VERSION, clientVersion: CLIENT_VERSION, capabilities: [...CAPABILITIES] }, kind);
+  };
   return {
     coord_bind: tool({ description: "Bind this live OAuth connection after authenticated browser project consent. Does not approve artifacts.", args: requestArgs, scope: "coord:read", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "oauthAuthority:bind", args, "mutation") }),
-    coord_status: tool({ description: "Read current project and goal status.", args: requestArgs, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "projects:status", args, "query") }),
-    coord_project_rules: tool({ description: "Read approved project rules.", args: requestArgs, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "memories:projectRules", args, "query") }),
-    coord_review_memories: tool({ description: "List proposed rules or learned lessons for advisory review.", args: { ...requestArgs, kind: v.union(v.literal("rule"), v.literal("lesson")), cursor: v.optional(v.string()) }, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "memories:reviewList", args, "query") }),
-    coord_review_memory: tool({ description: "Read canonical detail at one exact revision and hash. Expand every chunk before requesting approval.", args: { ...requestArgs, memoryId: v.string(), revision: v.number(), hash: v.string(), offset: v.optional(v.number()) }, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "memories:reviewDetail", args, "query") }),
-    coord_propose_rule: tool({ description: "Propose source-backed guidance; this grants no approval authority.", args: { ...requestArgs, memoryId: v.string(), content: v.string(), sources: v.array(repositoryMemorySource), applicability: v.array(v.string()), confidence: v.string() }, scope: "coord:propose", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "memories:proposeRule", args, "mutation") }),
-    coord_request_rule_approval: tool({ description: "Request exact human passkey approval and return its binding and status. A chat response is not approval.", args: { ...requestArgs, memoryId: v.string(), revision: v.number(), hash: v.string() }, scope: "coord:approval-request", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "approvalRequests:requestRule", args, "mutation") }),
-    coord_approval_request: tool({ description: "Read authoritative approval request status after pending or uncertain outcomes.", args: { ...requestArgs, approvalRequestId: v.string() }, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "approvalRequests:get", args, "query") }),
-    coord_cancel_approval_request: tool({ description: "Withdraw a pending approval request; completed decisions cannot be cancelled.", args: { ...requestArgs, approvalRequestId: v.string() }, scope: "coord:approval-request", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => forward(ctx, "approvalRequests:cancel", args, "mutation") }),
+    coord_status: tool({ description: "Read current project and goal status of this connection's own bound project. Call it with no arguments.", args: projectArgs, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "projects:status", args, "query") }),
+    coord_project_rules: tool({ description: "Read approved project rules of this connection's own bound project. Call it with no arguments.", args: projectArgs, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "memories:projectRules", args, "query") }),
+    coord_review_memories: tool({ description: "List proposed rules or learned lessons for advisory review.", args: { ...projectArgs, kind: v.union(v.literal("rule"), v.literal("lesson")), cursor: v.optional(v.string()) }, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "memories:reviewList", args, "query") }),
+    coord_review_memory: tool({ description: "Read canonical detail at one exact revision and hash. Expand every chunk before requesting approval.", args: { ...projectArgs, memoryId: v.string(), revision: v.number(), hash: v.string(), offset: v.optional(v.number()) }, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "memories:reviewDetail", args, "query") }),
+    coord_propose_rule: tool({ description: "Propose source-backed guidance; this grants no approval authority.", args: { ...projectArgs, memoryId: v.string(), content: v.string(), sources: v.array(repositoryMemorySource), applicability: v.array(v.string()), confidence: v.string() }, scope: "coord:propose", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "memories:proposeRule", args, "mutation") }),
+    coord_request_rule_approval: tool({ description: "Request exact human passkey approval and return its binding and status. A chat response is not approval.", args: { ...projectArgs, memoryId: v.string(), revision: v.number(), hash: v.string() }, scope: "coord:approval-request", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "approvalRequests:requestRule", args, "mutation") }),
+    coord_approval_request: tool({ description: "Read authoritative approval request status after pending or uncertain outcomes.", args: { ...projectArgs, approvalRequestId: v.string() }, scope: "coord:read", annotations: { readOnlyHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "approvalRequests:get", args, "query") }),
+    coord_cancel_approval_request: tool({ description: "Withdraw a pending approval request; completed decisions cannot be cancelled.", args: { ...projectArgs, approvalRequestId: v.string() }, scope: "coord:approval-request", annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }, handler: (ctx, args) => project(ctx, "approvalRequests:cancel", args, "mutation") }),
   };
 }
 function onboardingTools(bearer: string | undefined) {
@@ -71,7 +92,7 @@ class QueryOnlyMcpServer extends McpServer {
 const options = {
   name: "coord", version: "0.1.0",
   consentUrl: process.env.COORD_OAUTH_CONSENT_URL ?? (process.env.CONVEX_SITE_URL ? `${process.env.CONVEX_SITE_URL}/connect` : ""),
-  instructions: `Review and propose through scoped tools. Binding requires a live browser session, owner-installed project link and exact grant consent. Use the protected /connect page for sign-in and exact grant-to-project consent. When a Connect onboarding tool returns userId, linkStatus, url or next, relay every one of them to the user in plain language rather than summarizing: the exact Application user ID this host login is bound to, whether that user's project link is ready, needs Activate this project link, is missing, or merely did not appear in the newest hundred recorded links and needs Show more project links, or exists for that exact user but cannot be used because it is revoked, past its recorded deadline, never activated in time, or its agent access source credential is unavailable, the exact browser link and clicks, and the exact question to ask here next. A reason-naming linkStatus means the link is recorded against this exact Application user ID, so relay the reason and the owner remedy instead of suggesting another account. A browser OAuth approval only authenticates the host client; a separate interactive chat request is what reaches project consent. Human approval requires the protected passkey page. ${CONNECT_OFFER_SUMMARY}`,
+  instructions: `Review and propose through scoped tools. Binding requires a live browser session, owner-installed project link and exact grant consent. Use the protected /connect page for sign-in and exact grant-to-project consent. When a Connect onboarding tool returns userId, linkStatus, url or next, relay every one of them to the user in plain language rather than summarizing: the exact Application user ID this host login is bound to, whether that user's project link is ready, needs Activate this project link, is missing, or merely did not appear in the newest hundred recorded links and needs Show more project links, or exists for that exact user but cannot be used because it is revoked, past its recorded deadline, never activated in time, or its agent access source credential is unavailable, the exact browser link and clicks, and the exact question to ask here next. A reason-naming linkStatus means the link is recorded against this exact Application user ID, so relay the reason and the owner remedy instead of suggesting another account. A browser OAuth approval only authenticates the host client; a separate interactive chat request is what reaches project consent. Human approval requires the protected passkey page. Project tools act on the project this grant is already bound to and need no identity arguments: call them without backendId, projectId or any protocol, client-version or capability field, and never ask the user to supply those. Supplying a backendId or projectId that is not this connection's bound project is refused as a target mismatch that names the bound project; that refusal means the grant is bound and must never be relayed as a reason to re-authorize or redo the browser consent flow. ${CONNECT_OFFER_SUMMARY}`,
   // Connect advertises only the permissions its delivered workflows need, each with
   // its human-facing purpose. The backend policy still maps all eight scope names.
   scopes: Object.fromEntries(CONNECT_OFFERED_SCOPES.map(scope => [scope, CONNECT_SCOPE_PURPOSE[scope]!])),
@@ -125,7 +146,7 @@ class RequestScopedMcpServer extends QueryOnlyMcpServer {
     const bearer = bearerFrom(request);
     const access = bearer ? await ctx.runQuery(internal.connect.inspectAccess, { bearer }) : null;
     const scoped = access?.bound
-      ? new QueryOnlyMcpServer(components.mcp, { ...options, tools: { ...toolsFor(bearer), ...onboardingTools(bearer) }, warnings: false })
+      ? new QueryOnlyMcpServer(components.mcp, { ...options, tools: { ...toolsFor(bearer, access.project), ...onboardingTools(bearer) }, warnings: false })
       : new OnboardingMcpServer(components.mcp, { ...options, tools: onboardingTools(bearer), warnings: false });
     const response = await scoped.handleMcp(ctx, request);
     if (response.status !== 200) return response;

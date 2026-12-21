@@ -117,7 +117,14 @@ export async function bearerActor(ctx: AuthorityCtx, bearer: string, backendId: 
   if (!verified || verified.kind !== "access" || verified.resource !== oauthResource()) fail("UNAUTHORIZED", "OAuth bearer unavailable");
   const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", verified.grantId)).unique();
   const state = await currentConnection(ctx, connection);
-  if (state.connection.userId !== verified.userId || state.connection.clientId !== verified.clientId || state.connection.backendId !== backendId || state.connection.projectId !== projectId || !state.connection.rootCredentialId) fail("UNAUTHORIZED", "OAuth binding required");
+  if (state.connection.userId !== verified.userId || state.connection.clientId !== verified.clientId || !state.connection.rootCredentialId) fail("UNAUTHORIZED", "OAuth binding required");
+  // A verified, live, bound bearer that merely names the wrong target is refused as a
+  // target mismatch, never as a missing binding: reporting it as unbound sent hosts back
+  // through the whole browser consent flow for a connection that was already bound. Only
+  // this connection's own bound target is named, to the already-verified bearer of that
+  // exact connection, so nothing foreign is disclosed and nothing the caller supplied is
+  // echoed back. The refusal stays closed: no request is redirected at the bound project.
+  if (state.connection.backendId !== backendId || state.connection.projectId !== projectId) fail("FORBIDDEN", `This OAuth connection is bound to project ${state.connection.projectId} on backend ${state.connection.backendId}; the requested project is a different target. The connection itself remains bound and needs no re-authorization.`);
   const actor = await ctx.db.query("credentials").withIndex("by_stable_id", q => q.eq("id", state.connection.rootCredentialId!)).unique();
   if (!actor || actor.connectionId !== connection!._id) fail("UNAUTHORIZED", "OAuth binding unavailable");
   // Per-token scopes further narrow the immutable root consent without writes.

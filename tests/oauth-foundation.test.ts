@@ -199,7 +199,10 @@ test("legacy supervisors and verifiers cannot authorize a target with revoked OA
 test("MCP forwards a request-local bearer into the domain transaction and read review needs no touch", async () => {
   const { f } = await foundation();
   const ctx = f.context() as unknown as Parameters<typeof mcpIngress.handleMcp>[0];
-  const response = await mcpIngress.handleMcp(ctx, new Request(`${resource}`, { method: "POST", headers: { Authorization: "Bearer access-one", "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "coord_status", arguments: Object.fromEntries(Object.entries(request()).filter(([key]) => key !== "token" && key !== "oauthBearer")) } }) }));
+  // Zero arguments: the bearer in the request header is the only thing that reaches the
+  // domain transaction, and the bound target and first-party handshake are supplied by the
+  // server. Restating them was never possible for a host that cannot discover those IDs.
+  const response = await mcpIngress.handleMcp(ctx, new Request(`${resource}`, { method: "POST", headers: { Authorization: "Bearer access-one", "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "coord_status", arguments: {} } }) }));
   assert.equal(response.status, 200);
   assert(!JSON.stringify(await response.json()).includes('"isError":true'));
   const token = f.table("tokens").get("access")!; token.expiresAt = Date.now() - 1;
