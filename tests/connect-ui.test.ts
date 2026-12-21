@@ -295,8 +295,13 @@ test("pending cancellation and expired readback never offer project authorizatio
     f.get("username").value = "cancel-attempt"; await f.submit(); await f.submit();
     f.get("cancel").onclick!(); await until(() => f.get("handoff-note").textContent.includes("cancelled"));
     for (const id of ["review", "complete", "cancel", "cancel-zone", "project-choice", "project-label", "project-row"]) assert.equal(f.get(id).hidden, true, id);
+    // This link stays dead, but only this attempt ended, so the card sends the human back to
+    // the host for a new one rather than implying a whole new host login is required.
+    assert.match(f.get("handoff-note").textContent, /only this attempt ended: ask your host "Finish connecting Coord\." again for a new link/);
+    assert.doesNotMatch(f.get("handoff-note").textContent, /mcp login/);
     f.setState("expired"); f.get("refresh").onclick!(); await until(() => f.get("handoff-note").textContent.includes("expired"));
     assert.equal(f.get("review").hidden, true); assert.equal(f.get("complete").hidden, true);
+    assert.match(f.get("handoff-note").textContent, /only this attempt ended: ask your host "Finish connecting Coord\." again for a new link/);
     assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
   } finally { f.restore(); }
 });
