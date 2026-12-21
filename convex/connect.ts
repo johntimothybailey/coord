@@ -144,7 +144,7 @@ function hostNext(step: HostStep, userId: Doc<"users">["_id"], linkStatus: LinkS
   const account = `This host login is bound to Coord Application user ID ${userId}.`;
   const link = linkGuidance(linkStatus, step.state === "pending" ? step.url : connectPageUrl());
   const fresh = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
-  if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 choose the Authorized project, choose Review exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
+  if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
   if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
   if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, refresh or re-list this host's tools, or restart its connection.`;
   if (step.state === "cancelled") return `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;

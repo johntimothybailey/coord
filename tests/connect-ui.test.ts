@@ -38,7 +38,7 @@ const badgeOf = (card: Element) => descend(card).filter(child => child.className
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
-async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; userId?: string; review?: () => Promise<unknown>; finish?: () => Promise<unknown>; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
+async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
@@ -120,12 +120,12 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       // failStatus reproduces the live refusal: currentConnection refuses a revoked row, so
       // connect:status stops returning any state for the handoff bound to it.
       case "connect:status": { if (failStatus) throw new Error("Synthetic refused handoff"); value = { state }; break; }
-      case "connect:review": value = options.review ? await options.review() : { state, review: { handoffId: args.handoffId, grantId: "grant", userId, clientId: "client", resource: backend.replace(".cloud", ".site") + "/mcp", grantCreatedAt: Date.now() - 1_000, backendId: "backend", projectId: "project", sourceCredentialId: "agent", linkId: "link", generation: 1, scopes: ["coord:read"], absoluteExpiresAt: connection.absoluteExpiresAt }, digest: "d".repeat(64) }; break;
+      case "connect:review": value = options.review ? await options.review(args) : { state, review: { handoffId: args.handoffId, grantId: "grant", userId, clientId: "client", resource: backend.replace(".cloud", ".site") + "/mcp", grantCreatedAt: Date.now() - 1_000, backendId: "backend", projectId: "project", sourceCredentialId: "agent", linkId: args.linkId, generation: args.generation, scopes: ["coord:read"], absoluteExpiresAt: connection.absoluteExpiresAt }, digest: "d".repeat(64) }; break;
       case "connect:complete": state = "authorized_awaiting_host"; value = { state, projectId: "project", absoluteExpiresAt: connection.absoluteExpiresAt }; break;
       case "connect:cancel": state = "cancelled"; value = { state }; break;
       // authRequest "absent" is the unavailable/expired selector; any other value is the
       // authoritative status this page must report rather than assume.
-      case "mcpConsent:getAuthRequest": value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
+      case "mcpConsent:getAuthRequest": value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: options.clientName ?? "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
       case "mcpConsent:authorize": value = { redirectUrl: "http://127.0.0.1:1234/callback?code=private-code-canary&state=private-state-canary" }; break;
       default: throw new Error("Unexpected fixture RPC " + payload.path);
     }
@@ -174,6 +174,41 @@ test("the redesigned page loads nothing external and reaches the DOM only throug
   assert.doesNotMatch(connectHtml, /\son\w+=/, "the page carries no inline event handler attribute");
 });
 
+test("the Athena deep-ocean theme is pure first-party CSS with no fetched asset of any kind", () => {
+  // The whole aesthetic — ambient mesh glow, 56px grid, frosted glass, gradient hero text,
+  // glowing status dots — is built from gradients and shadows, never from a fetched image,
+  // font or sprite. The no-url(/no-external-origin assertions above are the hard boundary;
+  // these pin the exact mechanism so a future "small tweak" cannot reintroduce a request.
+  assert.match(connectCss, /background-color:#040812/);
+  for (const glow of ["rgba(6,182,212,.20)", "rgba(14,165,233,.20)", "rgba(59,130,246,.12)"]) assert.ok(connectCss.includes(glow), glow);
+  assert.match(connectCss, /background-size:auto,auto,auto,56px 56px,56px 56px/);
+  assert.equal((connectCss.match(/radial-gradient\(/g) ?? []).length >= 3, true, "the ambient mesh is three radial gradients");
+  // Frosted glass focus card, and the calm slate variant every settled card uses.
+  assert.match(connectCss, /\.focus-card\{[^}]*border-radius:22px/);
+  assert.match(connectCss, /\.focus-card\{[^}]*background:linear-gradient\(155deg,rgba\(15,23,42,\.78\),rgba\(2,6,23,\.90\)\)/);
+  assert.match(connectCss, /\.focus-card\{[^}]*border:1px solid rgba\(34,211,238,\.30\)/);
+  assert.match(connectCss, /\.focus-card\{[^}]*backdrop-filter:blur\(24px\) saturate\(150%\)/);
+  assert.match(connectCss, /\.focus-card\{[^}]*inset 0 1px 0 rgba\(255,255,255,\.08\)/);
+  assert.match(connectCss, /\.focus-card\.calm\{border-color:rgba\(148,163,184,\.20\)/);
+  // White-to-cyan gradient hero text and the glowing sky-cyan primary action.
+  assert.match(connectCss, /\.hero\{[^}]*background:linear-gradient\(to right,#ffffff 15%,#a5f3fc 65%,#38bdf8 100%\)/);
+  assert.match(connectCss, /\.hero\{[^}]*-webkit-background-clip:text/);
+  assert.match(connectCss, /\.hero\{[^}]*color:transparent/);
+  assert.match(connectCss, /\.btn-primary\{[^}]*background:linear-gradient\(135deg,#0284c7,#0ea5e9\)/);
+  assert.match(connectCss, /\.btn-primary\{[^}]*border-color:rgba\(125,211,252,\.45\)/);
+  // Every status badge carries its own glowing IoT-style dot, drawn from currentColor.
+  assert.match(connectCss, /\.badge::before\{content:"";[^}]*box-shadow:0 0 7px currentColor/);
+  for (const tone of [["badge-ok", "#6ee7b7"], ["badge-info", "#67e8f9"], ["badge-warn", "#fcd34d"], ["badge-danger", "#fda4af"], ["badge-muted", "#cbd5e1"]] as const) assert.match(connectCss, new RegExp(`\\.${tone[0]}\\{[^}]*color:${tone[1]}`), tone[0]);
+  // A centred 540px stage for the one open decision, widening to 760px for the listings.
+  assert.match(connectCss, /#stage\{max-width:540px/);
+  assert.match(connectCss, /#stage\.wide\{max-width:760px\}/);
+  // Accessibility floor: a visible sky focus ring and a reduced-motion opt-out.
+  assert.match(connectCss, /focus-visible[^{]*\{outline:2px solid #38bdf8/);
+  assert.match(connectCss, /@media\(prefers-reduced-motion:reduce\)\{\*\{transition:none!important;animation:none!important\}/);
+  // Dark-first: the page declares the scheme it is actually drawn for.
+  assert.match(connectCss, /color-scheme:dark/);
+});
+
 test("native WebAuthn conversion uses only the installed method's wire fields", () => {
   assert.deepEqual([...new Uint8Array(creationOptions({ challenge: "AQI", user: { id: "Aw", name: "u", displayName: "u" }, excludeCredentials: [{ id: "BA", type: "public-key" }] }).challenge as Uint8Array<ArrayBuffer>)], [1, 2]);
   assert.equal(requestOptions({ challenge: "AQI", allowCredentials: [{ id: "Aw", type: "public-key" }] }).allowCredentials?.[0]?.type, "public-key");
@@ -181,28 +216,40 @@ test("native WebAuthn conversion uses only the installed method's wire fields", 
   assert.deepEqual(response, { id: "id", rawId: "AQ", type: "public-key", clientExtensionResults: {}, response: { clientDataJSON: "Ag", authenticatorData: "Aw", signature: "BA" } });
 });
 
-test("browser confirms account creation, activates exact own link, reviews binding and distinguishes awaiting host from connected", async () => {
+test("browser confirms account creation, activates exact own link, auto-reviews the binding and distinguishes awaiting host from connected", async () => {
   const f = await browser("?handoff=" + "a".repeat(64) + "&code=must-not-store&state=must-not-store");
   try {
     f.get("username").value = "new-user"; await f.submit();
-    assert.match(f.get("status").textContent, /username is new/); assert.equal(f.get("login").textContent, "Create account with passkey"); assert.equal(f.nativeCalls, 0);
+    // The new-account confirmation belongs inside the card holding that decision, not in a
+    // banner above it, so the one global status line stays silent and unrendered.
+    assert.match(f.get("signin-note").textContent, /username is new/); assert.equal(f.visible("status"), false); assert.equal(f.get("login").textContent, "Create account with passkey"); assert.equal(f.nativeCalls, 0);
     await f.submit(); assert.equal(f.get("user-id-full").textContent, "public-user"); assert.equal(f.nativeCalls, 1); assert.equal(f.get("identity").hidden, false);
     assert.match(content(f.get("links")), /Agent access source agent/); assert.match(content(f.get("links")), /UTC/); assert.match(content(f.get("links")), /Read this project's status, approved rules/);
     assert.equal(cards(f.get("links"))[0]!.children.find(child => child.tag === "details")!.open, false);
     assert.match(content(f.get("connection-list")), /Registered record — current authority is not confirmed/);
     control(f.get("links"), "Activate this project link")!.onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
-    f.get("review").onclick!(); await until(() => !f.get("complete").hidden); assert.match(f.get("binding").textContent, /"projectId": "project"/);
+    // Step 4 reviews itself: no separate Review click exists, and Authorize appears only once
+    // the exact server-derived digest for this exact selection has been populated.
+    await until(() => !f.get("complete").hidden); assert.match(f.get("binding").textContent, /"projectId": "project"/);
     const readable = content(f.get("binding-summary"));
     assert.match(readable, /Project and backend\s+project · backend/); assert.match(readable, /Agent access source agent/); assert.match(readable, /UTC/); assert.match(readable, /browser-clock estimate/);
     assert.match(content(f.get("binding-scopes")), /Read this project's status, approved rules/);
     assert.equal(f.get("binding-details").hidden, false); assert.equal(f.get("binding-details").open, false);
     for (const field of ["grantId", "userId", "resource", "generation", "digest"]) assert.match(f.get("binding").textContent, new RegExp(field));
     assert.match(f.get("binding-boundary").textContent || connectHtml, /no human approval authority/);
+    // One active link needs no dropdown at all, and the hero plus one meta strip carry it.
+    assert.equal(f.visible("project-row"), false); assert.equal(f.visible("project-choice"), false);
+    assert.equal(f.get("handoff-hero").textContent, "Connect project");
+    assert.match(f.get("handoff-meta").textContent, /Backend backend · Agent agent \(gen 1\) · Access ends in about/);
     f.get("complete").onclick!(); await until(() => f.get("handoff-note").textContent.includes("awaiting the host"));
-    assert.match(f.get("status").textContent, /Not connected until your host binds it/); assert.doesNotMatch(f.get("status").textContent, /^Connected/);
+    assert.equal(f.get("handoff-hero").textContent, "Project authorized — awaiting your host");
+    assert.equal(f.visible("status"), false, "the card owns this outcome, so no banner repeats it");
     assert.match(f.get("handoff-note").textContent, /return to your interactive host chat session \(Codex or Claude Code\) and ask "Finish connecting Coord again, then show its current project status\."/);
     assert.deepEqual(f.calls.find(call => call.path === "connect:complete")?.args, { handoffId: "a".repeat(64), linkId: "link", generation: 1, digest: "d".repeat(64) });
-    f.setState("connected"); f.get("refresh").onclick!(); await until(() => f.get("status").textContent.startsWith("Connected:"));
+    // A settled card carries no empty action bar, so there is no stray divider under it.
+    assert.equal(f.visible("handoff-actions"), false);
+    f.setState("connected"); f.get("refresh").onclick!(); await until(() => f.get("handoff-note").textContent.startsWith("Connected:"));
+    assert.equal(f.get("handoff-hero").textContent, "This exact project connection is bound");
     assert.deepEqual(f.history, ["/connect"]); assert(!JSON.stringify([...f.storage.items]).includes("must-not-store"));
     assert(!f.all.some(element => /private-refresh-canary|fixture.access.signature/.test(element.textContent)));
     f.storage.setItem("coord-connect:https://other-backend.convex.cloud:auth:keep", "unrelated-session");
@@ -215,12 +262,17 @@ test("OAuth labels stay text, denial remains separate and authorization codes ne
   try {
     f.get("username").value = "existing"; await f.submit(); assert.equal(f.get("login").textContent, "Sign in with passkey"); await f.submit();
     assert.match(f.get("oauth-details").textContent, /<img src=untrusted>/);
+    // The declared client label is the hero, beside the amber pill that marks it unverified.
+    assert.equal(f.get("oauth-hero").textContent, "Allow <img src=untrusted> declared client?");
+    assert.equal(f.visible("oauth-unverified"), true); assert.ok(connectHtml.includes('<span id="oauth-unverified" class="badge badge-warn" hidden>Unverified label</span>'));
     assert.match(content(f.get("oauth-summary")), /<img src=untrusted> declared client/);
     assert.match(content(f.get("oauth-summary")), /Unverified label/);
     assert.match(content(f.get("oauth-scopes")), /Read this project's status, approved rules/);
     assert.match(content(f.get("oauth-summary")), /pending/); assert.equal(f.get("oauth-exact").open, false);
     f.get("oauth-deny").onclick!(); await until(() => !f.get("return-client").hidden);
-    assert.match(f.get("status").textContent, /denied/); assert.equal(f.calls.find(call => call.path === "mcpConsent:authorize")?.args.approve, false);
+    assert.equal(f.get("oauth-hero").textContent, "Denied — no project was authorized");
+    assert.match(f.get("oauth-next").textContent, /denied/); assert.equal(f.visible("status"), false, "the card owns this outcome");
+    assert.equal(f.calls.find(call => call.path === "mcpConsent:authorize")?.args.approve, false);
     assert(!f.all.some(element => /private-code-canary|private-state-canary/.test(element.textContent))); assert(!JSON.stringify([...f.storage.items]).includes("private-code-canary"));
     f.get("return-client").onclick!(); assert.match(f.navigation[0]!, /code=private-code-canary/);
   } finally { f.restore(); }
@@ -261,18 +313,77 @@ test("a null native passkey result reports cancellation and a retry starts a fre
 });
 
 
-test("a late project review cannot authorize a changed selection", async () => {
-  let review!: (value: unknown) => void;
-  const f = await browser("?handoff=" + "c".repeat(64), { review: () => new Promise(resolve => { review = resolve; }) });
+// Step 4 reviews itself, so the answer for a selection the human has already moved away from
+// is in flight exactly when it matters most. Two independent guards (the page epoch and the
+// per-review token) must both keep that stale tuple out of the newer selection, and the
+// declared link/generation in the returned tuple must match what was asked for.
+test("a stale automatic review cannot overwrite or authorize a newer selection", async () => {
+  const pending: { args: Record<string, unknown>; resolve: (value: unknown) => void }[] = [];
+  const first = activeRow("race-first"), second = { ...activeRow("race-second"), generation: 3 };
+  const f = await browser("?handoff=" + "c".repeat(64), { existing: true, listing: { links: [[first, second]] }, review: args => new Promise(resolve => { pending.push({ args, resolve }); }) });
   try {
-    f.get("username").value = "selection-race"; await f.submit(); await f.submit();
-    control(f.get("links"), "Activate this project link")!.onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
-    f.get("review").onclick!(); await until(() => typeof review === "function");
-    f.get("project-choice").value = "another-selection"; f.get("project-choice").onchange!();
-    review({ state: "pending", review: { projectId: "old-project" }, digest: "d".repeat(64) });
+    f.get("username").value = "selection-race"; await f.submit();
+    // The second submit is not awaited: the automatic review it starts is deliberately left
+    // in flight, which is the only way the superseded answer can be made to land late.
+    f.get("signin-form").onsubmit!({ preventDefault() {} });
+    await until(() => pending.length === 1);
+    // Two selectable links, so the selector really is rendered and the first review is for it.
+    assert.equal(f.visible("project-row"), true); assert.equal(f.get("project-choice").children.length, 2);
+    assert.equal(pending[0]!.args.linkId, "race-first");
+    f.get("project-choice").value = "race-second"; f.get("project-choice").onchange!();
+    await until(() => pending.length === 2);
+    assert.equal(pending[1]!.args.linkId, "race-second");
+    // The superseded answer lands first and must change nothing.
+    pending[0]!.resolve({ state: "pending", review: { ...first, linkId: "race-first", generation: 2, projectId: "stale-project", absoluteExpiresAt: Date.now() + 600_000 }, digest: "a".repeat(64) });
     await new Promise(resolve => setTimeout(resolve, 5));
-    assert.equal(f.get("complete").hidden, true); assert.equal(f.get("binding-details").hidden, true); assert.equal(f.get("binding-summary").hidden, true); assert.equal(f.get("binding-scopes").hidden, true);
-    assert.match(f.get("handoff-note").textContent, /selection changed/); assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
+    assert.equal(f.get("complete").hidden, true, "a stale review never enables Authorize");
+    assert.equal(f.get("binding-details").hidden, true); assert.equal(f.get("binding-summary").hidden, true); assert.equal(f.get("binding-scopes").hidden, true);
+    assert.doesNotMatch(f.get("binding").textContent, /stale-project/);
+    assert.match(f.get("handoff-note").textContent, /selection changed/);
+    // The current selection's own answer is the only one that may populate the digest.
+    pending[1]!.resolve({ state: "pending", review: { linkId: "race-second", generation: 3, projectId: "project", backendId: "backend", sourceCredentialId: "agent", scopes: ["coord:read"], absoluteExpiresAt: Date.now() + 600_000 }, digest: "b".repeat(64) });
+    await until(() => !f.get("complete").hidden);
+    assert.match(f.get("binding").textContent, /"digest": "b{64}"/);
+    f.get("complete").onclick!(); await until(() => f.get("handoff-note").textContent.includes("awaiting the host"));
+    assert.deepEqual(f.calls.find(call => call.path === "connect:complete")?.args, { handoffId: "c".repeat(64), linkId: "race-second", generation: 3, digest: "b".repeat(64) });
+  } finally { f.restore(); }
+});
+
+// A review whose returned tuple names a different link or generation than the selection it
+// was asked for is refused outright: Authorize is withheld rather than offered over a
+// binding this page never displayed.
+test("a review whose tuple names another link withholds Authorize and offers Retry review", async () => {
+  const f = await browser("?handoff=" + "c".repeat(64), { existing: true, listing: { links: [[activeRow("asked-link")]] }, review: async () => ({ state: "pending", review: { linkId: "other-link", generation: 9, projectId: "other-project" }, digest: "e".repeat(64) }) });
+  try {
+    f.get("username").value = "mismatched-review"; await f.submit(); await f.submit();
+    await until(() => !f.get("review").hidden);
+    assert.equal(f.get("complete").hidden, true, "a mismatched tuple never enables Authorize");
+    assert.match(f.get("review-error").textContent, /did not match the project link selected here/);
+    assert.match(f.get("review-error").textContent, /Authorize this exact project connection stays withheld/);
+    assert.ok(connectHtml.includes('<button id="review" type="button" class="btn btn-secondary" hidden>Retry review</button>'));
+    assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
+  } finally { f.restore(); }
+});
+
+// A transient refusal of the automatic review must say so and keep Authorize withheld, never
+// silently leave the previous card looking ready.
+test("a failed automatic review withholds Authorize, explains itself and recovers through Retry review", async () => {
+  let fail = true;
+  const f = await browser("?handoff=" + "c".repeat(64), { existing: true, listing: { links: [[activeRow("retry-link")]] }, review: async args => { if (fail) throw new Error("Synthetic review failure"); return { state: "pending", review: { linkId: String(args.linkId), generation: Number(args.generation), projectId: "project", backendId: "backend", sourceCredentialId: "agent", scopes: ["coord:read"], absoluteExpiresAt: Date.now() + 600_000 }, digest: "f".repeat(64) }; } });
+  try {
+    f.get("username").value = "review-failure"; await f.submit(); await f.submit();
+    await until(() => !f.get("review").hidden);
+    assert.equal(f.get("complete").hidden, true, "a failed review never enables Authorize");
+    assert.equal(f.visible("review-error"), true);
+    assert.match(f.get("review-error").textContent, /could not be read, so nothing is displayed/);
+    assert.match(f.get("review-error").textContent, /No project is bound and nothing was cancelled/);
+    assert.equal(f.get("handoff-badge").textContent, "Review unavailable — Authorize withheld");
+    // Cancelling the attempt never depended on a review succeeding.
+    assert.equal(f.get("cancel").hidden, false);
+    fail = false;
+    f.get("review").onclick!(); await until(() => !f.get("complete").hidden);
+    assert.equal(f.visible("review-error"), false); assert.equal(f.get("review").hidden, true);
+    assert.match(f.get("binding").textContent, /"digest": "f{64}"/);
   } finally { f.restore(); }
 });
 
@@ -518,15 +629,26 @@ test("listed link rows that are not selectable never claim that no project link 
 test("the page keeps every numbered Connect step that host chat guidance names and orders the workflow above the listings", () => {
   // Host guidance in convex/connect.ts sends people to "section 2" (convex/connect.ts:136-137)
   // and to "section 4" (convex/connect.ts:147) and names the exact control labels below, so
-  // every one of those numbered headings must exist literally in this markup.
-  assert.ok(connectHtml.includes('<h2 class="card-title">1. Sign in</h2>'));
+  // every one of those numbered headings must exist literally in this markup. The decluttered
+  // card header carries the number in its own <h2> eyebrow, so a relayed "section 4" still
+  // lands on a numbered heading that is actually rendered.
+  assert.ok(connectHtml.includes('<h2 class="step-eyebrow">1. Sign in</h2>'));
+  assert.ok(connectHtml.includes('<h2 class="step-eyebrow">2. Activate project link</h2>'));
   assert.ok(connectHtml.includes('<h2 class="panel-title">2. Project links</h2>'));
-  assert.ok(connectHtml.includes('<h2 class="card-title">3. Approve agent login request</h2>'));
-  assert.ok(connectHtml.includes('<h2 class="card-title">4. Bind project to this agent session</h2>'));
+  assert.ok(connectHtml.includes('<h2 class="step-eyebrow">3. Approve client login</h2>'));
+  assert.ok(connectHtml.includes('<h2 class="step-eyebrow">4. Bind project</h2>'));
   for (const step of ["Step 1 of 4", "Step 2 of 4", "Step 3 of 4", "Step 4 of 4"]) assert.ok(connectHtml.includes(step), step);
-  assert.ok(connectHtml.includes('<h2 class="card-title">Activate your new project link</h2>'));
-  for (const label of ["Sign in", "Project link", "Approve client", "Bind project"]) assert.ok(connectHtml.includes(`<span class="step-label">${label}</span>`), label);
-  for (const label of ["Activate this project link", "Review exact connection", "Authorize this exact project connection", "Cancel pending connection", "Authorized project", "Existing project connections"]) assert.ok(connectHtml.includes(label), label);
+  assert.ok(connectHtml.includes("Activate your new project link"));
+  for (const label of ["Activate this project link", "Authorize this exact project connection", "Cancel pending connection", "Authorized project", "Existing project connections"]) assert.ok(connectHtml.includes(label), label);
+  // The four-box stepper rail is gone, replaced by a four-dot micro-indicator inside each
+  // card header, so nothing above the focus card duplicates what the card already states.
+  for (const gone of ['id="step-rail"', 'id="step-1"', 'id="step-4-state"', 'class="step-pill"', 'class="stepper"']) assert.equal(connectHtml.includes(gone), false, gone);
+  assert.equal(connectCss.includes(".stepper"), false);
+  assert.match(connectHtml, /<span class="d done"><\/span>/);
+  // Step 4 reviews itself, so the separate manual Review click is gone; the only review
+  // control left is the recovery one, and it ships hidden.
+  assert.equal(connectHtml.includes("Review exact connection"), false);
+  assert.ok(connectHtml.includes('<button id="review" type="button" class="btn btn-secondary" hidden>Retry review</button>'));
   // Disconnect's exact consequence is stated once, where both the drawer and the tab show it,
   // instead of repeated as a paragraph on every record card.
   assert.match(connectHtml, /Disconnect revokes the selected connection and retains its record as a tombstone; Sign out only ends this browser session/);
@@ -535,13 +657,28 @@ test("the page keeps every numbered Connect step that host chat guidance names a
   assert.equal(connectHtml.includes("<h2>Agent authorization request</h2>"), false);
   assert.equal(connectHtml.includes("<h2>3. Confirm exact project connection</h2>"), false);
   assert.match(connectHtml, /Each username has its own Application user ID/);
-  for (const id of ["step-progress", "step-rail", "copy-user-id", "copy-note", "oauth-note", "identity", "secondary-toggle", "listing-tabs"]) assert.match(connectHtml, new RegExp(`id="${id}"`), id);
+  for (const id of ["step-progress", "copy-user-id", "copy-user-id-inline", "copy-note", "oauth-note", "oauth-next", "identity", "secondary-toggle", "listing-tabs", "review-error", "handoff-meta"]) assert.match(connectHtml, new RegExp(`id="${id}"`), id);
   // Return to requesting client stays an explicit button click, never an automatic redirect.
   assert.match(connectHtml, /<button id="return-client" type="button" class="btn btn-primary" hidden>Return to requesting client<\/button>/);
-  // Workflow first: identity strip, status and rail precede the focus cards, and both
-  // listings come last so an open approval is never pushed below the fold.
+  // The single-line whisper footer replaces the old paragraph, and still names the notices.
+  assert.match(connectHtml, /<footer>Private keys stay in your authenticator · Closing sends no approval · <a href="\/connect\/third-party-notices\.txt">Third-party notices<\/a><\/footer>/);
+  // Workflow first: the account strip, the one status line and the idle step line precede the
+  // focus cards, and both listings come last so an open approval is never pushed below the fold.
   const order = (id: string) => { const index = connectHtml.indexOf(`id="${id}"`); assert.notEqual(index, -1, id); return index; };
-  for (const [before, after] of [["identity", "status"], ["status", "step-rail"], ["step-rail", "step-progress"], ["step-progress", "signin"], ["signin", "oauth"], ["oauth", "handoff"], ["handoff", "activate-link"], ["activate-link", "secondary"]] as const) assert.ok(order(before) < order(after), `${before} precedes ${after}`);
+  for (const [before, after] of [["identity", "status"], ["status", "step-progress"], ["step-progress", "signin"], ["signin", "oauth"], ["oauth", "handoff"], ["handoff", "activate-link"], ["activate-link", "secondary"]] as const) assert.ok(order(before) < order(after), `${before} precedes ${after}`);
+});
+
+test("the Account popover is the only identity chrome and holds the exact ID with Copy ID, Refresh and Sign out", () => {
+  // Four top-bar buttons and a boxed two-row masthead are replaced by one native <details>
+  // pill. Everything the old strip exposed still exists, inside that one popover.
+  assert.match(connectHtml, /<details id="identity" hidden><summary>/);
+  assert.doesNotMatch(connectHtml, /<details id="identity"[^>]*\bopen\b/);
+  const popover = connectHtml.slice(connectHtml.indexOf('<details id="identity"'), connectHtml.indexOf("</details>", connectHtml.indexOf('<details id="identity"')));
+  for (const inside of ['id="user-id"', 'id="user-id-full"', "Application user ID", '<button id="copy-user-id" type="button" class="menu-pill">Copy ID</button>', '<button id="refresh" type="button" class="menu-pill">Refresh</button>', '<button id="signout" type="button" class="menu-pill">Sign out</button>']) assert.ok(popover.includes(inside), inside);
+  // The superseded separate expandable and loose mini buttons are gone.
+  assert.equal(connectHtml.includes('id="user-id-exact"'), false);
+  assert.equal(connectHtml.includes('class="mini">Copy ID'), false);
+  assert.ok(connectHtml.includes('<span class="wordmark">Coord</span>'));
 });
 
 test("Copy ID copies the exact full identifier and degrades where no clipboard exists", async () => {
@@ -575,19 +712,31 @@ test("an OAuth decision is restated in #oauth-summary and numbers the login-exit
   const f = await browser("?request=mcp_req_fixture", { existing: true });
   try {
     f.get("username").value = "approving"; await f.submit(); await f.submit();
-    assert.match(f.get("oauth-note").textContent, /only authenticates the requesting host client for Application user ID public-user/);
-    assert.match(f.get("oauth-note").textContent, /project link is not active yet/);
+    // The card itself states the boundary in one static line; only a real problem adds a
+    // warning, and a pending link that still needs activating is exactly that.
+    assert.ok(connectHtml.includes("Signs this client into your Coord account. No project is bound yet — you’ll bind a project in step 4."));
+    assert.match(f.get("oauth-note").textContent, /Warning: This account's project link is not active yet/);
+    // The step line belongs to the idle view only, so it is not rendered above an open card.
+    assert.equal(f.visible("step-progress"), false); assert.equal(f.visible("status"), false);
     assert.match(f.get("step-progress").textContent, /decide it in step 3 below/);
-    assert.equal(f.get("oauth-badge").textContent, "Awaiting your decision");
+    assert.equal(f.visible("oauth-badge"), false, "an open question needs no second badge restating it");
+    assert.equal(f.visible("oauth-dots"), true);
     assert.match(content(f.get("oauth-summary")), /Project link readiness\s+Project link needs activation/);
     f.get("oauth-approve").onclick!(); await until(() => !f.get("return-client").hidden);
-    // The decision replaces the pending buttons in place rather than adding a second row.
+    // The decision replaces the pending buttons, subtitle and permission list in place rather
+    // than adding a second row below them.
     assert.equal(f.get("oauth-approve").hidden, true); assert.equal(f.get("oauth-deny").hidden, true);
+    assert.equal(f.visible("oauth-sub"), false); assert.equal(f.visible("oauth-scopes"), false);
+    assert.equal(f.visible("oauth-unverified"), false); assert.equal(f.visible("oauth-dots"), false);
+    assert.equal(f.get("oauth-hero").textContent, "Approved — return to your requesting client");
     assert.equal(f.get("oauth-badge").textContent, "Approved — return to client");
+    assert.equal(f.get("oauth").className, "focus-card calm");
     // The summary no longer leaves the pre-decision server status on screen.
     assert.match(content(f.get("oauth-summary")), /Request status approved — click Return to requesting client below/);
     assert.doesNotMatch(content(f.get("oauth-summary")), /Request status pending/);
-    const note = f.get("oauth-note").textContent;
+    // One next-step box carries the remaining clicks; the pending warning is withdrawn.
+    assert.equal(f.visible("oauth-note"), false);
+    const note = f.get("oauth-next").textContent;
     assert.match(note, /\(1\) Choose Return to requesting client below now/);
     assert.match(note, /codex mcp login or claude mcp login is still blocked/);
     assert.match(note, /exit back to your shell prompt/);
@@ -604,15 +753,17 @@ test("an OAuth request for an account with no selectable link warns inline befor
     f.get("username").value = "other-account"; await f.submit(); await f.submit();
     const note = f.get("oauth-note").textContent;
     assert.match(note, /Application user ID public-user has no selectable project link/);
-    assert.match(note, /Choose Copy ID above to compare this exact Application user ID/);
+    assert.match(note, /Choose Copy ID in the account menu above to compare this exact Application user ID/);
     assert.match(note, /an OAuth grant stays bound to the user who approved it/);
     assert.match(content(f.get("oauth-summary")), /No selectable project link/);
     assert.match(f.get("step-progress").textContent, /No selectable project link is listed for Application user ID public-user/);
-    assert.equal(f.get("step-3-state").textContent, "Awaiting your decision");
-    assert.equal(f.get("step-2-state").textContent, "No selectable link");
+    // First-time setup needs this exact ID in an owner terminal, so Copy ID is also offered
+    // inline beside the instruction that asks for it, not only inside the account menu.
+    assert.equal(f.get("copy-user-id-inline").hidden, false);
     f.get("oauth-deny").onclick!(); await until(() => !f.get("return-client").hidden);
-    assert.match(f.get("oauth-note").textContent, /receives that denial, completes its local callback and exits back to your shell prompt/);
+    assert.match(f.get("oauth-next").textContent, /receives that denial, completes its local callback and exits back to your shell prompt/);
     assert.equal(f.get("oauth-badge").textContent, "Denied — return to client");
+    assert.equal(f.get("oauth-hero").textContent, "Denied — no project was authorized");
   } finally { f.restore(); }
 });
 
@@ -621,11 +772,15 @@ test("the pending handoff note names the exact next click for each link availabi
   try {
     f.get("username").value = "pending-link"; await f.submit(); await f.submit();
     assert.match(f.get("handoff-note").textContent, /not active yet. Choose Activate this project link under 2. Project links/);
+    assert.equal(f.get("complete").hidden, true, "an inactive link leaves nothing to authorize");
     control(f.get("links"), "Activate this project link")!.onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
-    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below, choose Review exact connection, then choose Authorize this exact project connection/);
-    f.get("review").onclick!(); await until(() => !f.get("complete").hidden);
+    // Activation makes exactly one link selectable, so step 4 reviews it without a click and
+    // names the one remaining action.
+    await until(() => !f.get("complete").hidden);
     assert.match(f.get("handoff-note").textContent, /Compare the project, backend, agent access source and absolute deadline, then choose Authorize this exact project connection/);
-    assert.equal(f.get("handoff-badge").textContent, "Exact binding reviewed — ready to authorize");
+    assert.equal(f.get("handoff-badge").textContent, "Exact connection reviewed");
+    assert.equal(f.visible("review-error"), false); assert.equal(f.get("review").hidden, true);
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args), [{ handoffId: "d".repeat(64), linkId: "link", generation: 1 }]);
   } finally { f.restore(); }
   const none = await browser("?handoff=" + "d".repeat(64), { listing: { links: [[]] } });
   try {
@@ -674,14 +829,18 @@ test("an unrelated disconnect while a reviewed binding is open keeps that review
   const f = await browser("?handoff=" + "f".repeat(64), { existing: true, listing: { links: [[active]], connections: [[other]] } });
   try {
     f.get("username").value = "review-then-unrelated-disconnect"; await f.submit(); await f.submit();
-    f.get("review").onclick!(); await until(() => !f.get("complete").hidden);
-    const note = f.get("handoff-note").textContent, mark = f.get("handoff-badge").textContent;
+    await until(() => !f.get("complete").hidden);
+    const note = f.get("handoff-note").textContent, mark = f.get("handoff-badge").textContent, hero = f.get("handoff-hero").textContent;
+    const reviews = f.calls.filter(call => call.path === "connect:review").length;
     control(f.get("connection-list"), "Disconnect this exact connection")!.onclick!();
     await until(() => /revoked tombstone/.test(f.get("status").textContent));
     await until(() => !f.get("refresh").disabled);
     assert.equal(f.get("handoff-note").textContent, note, "an unrelated disconnect never retracts a post-review note");
     assert.equal(f.get("handoff-badge").textContent, mark);
-    for (const id of ["complete", "binding-summary", "binding-scopes", "binding-details", "review", "project-choice"]) assert.equal(f.get(id).hidden, false, id);
+    assert.equal(f.get("handoff-hero").textContent, hero);
+    // Nor does it re-review: the digest the human already compared must not be replaced.
+    assert.equal(f.calls.filter(call => call.path === "connect:review").length, reviews, "a reviewed handoff is never re-reviewed by an unrelated disconnect");
+    for (const id of ["complete", "binding-summary", "binding-scopes", "binding-details", "handoff-actions"]) assert.equal(f.get(id).hidden, false, id);
     f.get("complete").onclick!(); await until(() => f.get("handoff-note").textContent.includes("awaiting the host"));
     assert.deepEqual(f.calls.find(call => call.path === "connect:complete")?.args, { handoffId: "f".repeat(64), linkId: "bindable-link", generation: 4, digest: "d".repeat(64) });
   } finally { f.restore(); }
@@ -700,6 +859,7 @@ test("Show more project links rewrites the open OAuth and handoff notes once a p
     assert.match(f.get("handoff-note").textContent, /More project link pages are unread/);
     assert.match(f.get("oauth-note").textContent, /has no selectable project link, so step 4 would have nothing to bind/);
     assert.match(f.get("step-progress").textContent, /No selectable project link is listed/);
+    assert.equal(f.visible("step-progress"), false, "the step line stays out of an open workflow");
     // Both selectors are open at once: step 3 renders above step 4, and the listings stay
     // collapsed below both of them.
     assert.equal(f.get("oauth").hidden, false); assert.equal(f.get("handoff").hidden, false);
@@ -708,19 +868,20 @@ test("Show more project links rewrites the open OAuth and handoff notes once a p
     await until(() => !f.get("links-panel").hidden);
     control(f.get("links"), "Show more project links")!.onclick!();
     await until(() => f.get("project-choice").children.length === 1 && !f.get("refresh").disabled);
-    // Every surface is rewritten, and the now-false unread-pages sentence is gone everywhere.
-    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below, choose Review exact connection, then choose Authorize this exact project connection/);
+    // Every surface is rewritten, the now-false unread-pages sentence is gone everywhere, and
+    // the newly selectable link is reviewed automatically rather than waiting for a click.
+    await until(() => !f.get("complete").hidden);
+    assert.match(f.get("handoff-note").textContent, /This exact connection is displayed below/);
     assert.doesNotMatch(f.get("handoff-note").textContent, /More project link pages are unread|nothing to authorize here yet/);
+    assert.equal(f.get("handoff-hero").textContent, "Connect project");
     assert.match(f.get("step-progress").textContent, /An active project link is listed for this account/);
     assert.doesNotMatch(f.get("step-progress").textContent, /More project link pages are unread/);
-    assert.equal(f.get("step-2-state").textContent, "Active link ready");
-    assert.match(f.get("oauth-note").textContent, /only authenticates the requesting host client/);
-    assert.doesNotMatch(f.get("oauth-note").textContent, /Warning/);
+    assert.equal(f.visible("oauth-note"), false, "a ready link leaves no warning to show");
     assert.match(content(f.get("oauth-summary")), /Active project link ready/);
-    assert.equal(f.get("review").hidden, false); assert.equal(f.get("project-choice").hidden, false); assert.equal(f.get("project-label").hidden, false);
+    // One selectable link needs no dropdown, and the revealed link is the one actually reviewed.
+    assert.equal(f.visible("project-row"), false); assert.equal(f.visible("project-label"), false);
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args), [{ handoffId: "1".repeat(64), linkId: "late-link", generation: 2 }]);
     assert.equal(control(f.get("links"), "Show more project links"), undefined);
-    // The revealed link is the one the page actually offers, so Review really resolves it.
-    f.get("review").onclick!(); await until(() => !f.get("complete").hidden);
   } finally { f.restore(); }
 });
 
@@ -728,8 +889,10 @@ test("a failed link page withdraws the project controls and never leaves a note 
   const f = await browser("?handoff=" + "2".repeat(64) + "&request=mcp_req_fixture", { existing: true, listing: { links: [[activeRow("first-link")], [activeRow("second-link")]] } });
   try {
     f.get("username").value = "cleared-links"; await f.submit(); await f.submit();
-    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below/);
-    assert.equal(f.get("review").hidden, false);
+    await until(() => !f.get("complete").hidden);
+    // Two selectable links across the two pages, but only page one is read, so exactly one is
+    // selectable here and the selector stays out of the way.
+    assert.equal(f.visible("project-row"), false);
     f.get("secondary-toggle").onclick!(); await until(() => !f.get("links-panel").hidden);
     f.setFailPage("links");
     control(f.get("links"), "Show more project links")!.onclick!();
@@ -743,40 +906,42 @@ test("a failed link page withdraws the project controls and never leaves a note 
     assert.doesNotMatch(f.get("oauth-note").textContent, /has no selectable project link/);
     assert.match(f.get("step-progress").textContent, /The project link listing could not be read/);
     assert.doesNotMatch(f.get("step-progress").textContent, /lists no selectable project link/);
-    for (const id of ["review", "project-choice", "project-label", "project-row", "complete", "binding-summary", "binding-scopes", "binding-details"]) assert.equal(f.get(id).hidden, true, id);
+    for (const id of ["review", "review-error", "project-choice", "project-label", "project-row", "complete", "handoff-actions", "binding-summary", "binding-scopes", "binding-details"]) assert.equal(f.get(id).hidden, true, id);
     assert.equal(f.get("cancel").hidden, false, "cancelling the pending attempt never depended on a link");
     // In drawer view the badge's ancestors are rendered, so the failure really is on screen
     // without expanding anything, and the drawer summary reports the listing as unavailable
     // rather than as a zero count it never read.
     assert.equal(f.visible("secondary-badge"), true);
     assert.match(f.get("secondary-badge").textContent, /Project link listing failed to read/);
-    assert.match(f.get("secondary-summary").textContent, /Project links \(unavailable\) and existing connections \(1\)/);
-    // Recovery re-reads page one and restores exactly what that page supports.
+    assert.match(f.get("secondary-summary").textContent, /Links \(unavailable\) & Connections \(1\)/);
+    // Recovery re-reads page one, and the restored link is reviewed again automatically.
     f.setFailPage(null);
     control(f.get("links"), "Reload project links")!.onclick!();
     await until(() => f.get("project-choice").children.length === 1 && !f.get("refresh").disabled);
-    assert.match(f.get("handoff-note").textContent, /Choose your Authorized project below/);
-    assert.equal(f.get("review").hidden, false);
+    await until(() => !f.get("complete").hidden);
+    assert.match(f.get("handoff-note").textContent, /This exact connection is displayed below/);
     assert.equal(f.get("secondary-badge").hidden, true);
   } finally { f.restore(); }
 });
 
-test("the step line and rail describe what each selector's own read reported, not what the URL supplied", async () => {
+test("the idle step line and each card describe what that selector's own read reported, not what the URL supplied", async () => {
   const absent = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "absent" });
   try {
     absent.get("username").value = "request-absent"; await absent.submit(); await absent.submit();
     assert.match(absent.get("step-progress").textContent, /unavailable or expired, so step 3 cannot be completed here/);
     assert.doesNotMatch(absent.get("step-progress").textContent, /decide it in step 3 below/);
-    assert.equal(absent.get("step-3-state").textContent, "Unavailable or expired");
     assert.equal(absent.get("oauth-badge").textContent, "Unavailable or expired");
+    assert.equal(absent.get("oauth-hero").textContent, "This agent login request is unavailable");
+    assert.equal(absent.get("oauth").className, "focus-card calm");
     assert.equal(absent.get("oauth-approve").hidden, true); assert.equal(absent.get("oauth-deny").hidden, true);
+    assert.equal(absent.visible("oauth-actions"), false, "a dead request leaves no empty action bar");
   } finally { absent.restore(); }
   const settled = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "expired" });
   try {
     settled.get("username").value = "request-expired"; await settled.submit(); await settled.submit();
     assert.match(settled.get("step-progress").textContent, /no longer pending — it reports expired — so step 3 cannot be allowed or denied here/);
     assert.doesNotMatch(settled.get("step-progress").textContent, /decide it in step 3 below/);
-    assert.equal(settled.get("step-3-state").textContent, "Reported expired");
+    assert.equal(settled.get("oauth-hero").textContent, "This agent login request is already expired");
   } finally { settled.restore(); }
   for (const terminal of ["cancelled", "expired"] as const) {
     const f = await browser("?handoff=" + "3".repeat(64), { existing: true });
@@ -785,7 +950,16 @@ test("the step line and rail describe what each selector's own read reported, no
       f.get("username").value = "handoff-" + terminal; await f.submit(); await f.submit();
       assert.match(f.get("step-progress").textContent, /The project handoff on this page is no longer available, so step 4 cannot be completed with it/, terminal);
       assert.doesNotMatch(f.get("step-progress").textContent, /complete it in step 4 below/, terminal);
-      assert.equal(f.get("step-4-state").textContent, "Unavailable", terminal);
+      // One calm card states the outcome and nothing above or below it repeats or pads it.
+      assert.equal(f.get("handoff").className, "focus-card calm", terminal);
+      assert.equal(f.get("handoff-hero").textContent, terminal === "cancelled" ? "This connection attempt was cancelled" : "This connection attempt expired", terminal);
+      assert.equal(f.visible("status"), false, terminal);
+      assert.equal(f.visible("step-progress"), false, terminal);
+      assert.equal(f.visible("handoff-actions"), false, terminal);
+      assert.equal(f.visible("handoff-meta"), false, terminal);
+      assert.equal(f.visible("handoff-dots"), false, terminal);
+      assert.equal(f.visible("cancel-zone"), false, terminal);
+      assert.equal(f.get("handoff-badge").textContent, terminal === "cancelled" ? "Cancelled" : "Expired", terminal);
     } finally { f.restore(); }
   }
   // A still-usable handoff is described by its own state rather than lumped in as open.
@@ -794,10 +968,13 @@ test("the step line and rail describe what each selector's own read reported, no
     awaiting.setState("authorized_awaiting_host");
     awaiting.get("username").value = "handoff-awaiting"; await awaiting.submit(); await awaiting.submit();
     assert.match(awaiting.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
-    assert.equal(awaiting.get("step-4-state").textContent, "Awaiting host");
+    assert.equal(awaiting.get("handoff-hero").textContent, "Project authorized — awaiting your host");
+    assert.match(awaiting.get("handoff-note").textContent, /ask "Finish connecting Coord again, then show its current project status\."/);
     awaiting.setState("connected"); awaiting.get("refresh").onclick!();
     await until(() => /Step 4 is complete for this handoff/.test(awaiting.get("step-progress").textContent));
-    assert.equal(awaiting.get("step-4-state").textContent, "Connected");
+    // Connected is a different claim from authorized-awaiting-host, and reads differently.
+    assert.equal(awaiting.get("handoff-hero").textContent, "This exact project connection is bound");
+    assert.doesNotMatch(awaiting.get("handoff-note").textContent, /awaiting the host/);
   } finally { awaiting.restore(); }
   // A local decision settles the request immediately, without waiting for another read,
   // and its numbered return instructions then survive a later link-page read: once Return
@@ -811,9 +988,9 @@ test("the step line and rail describe what each selector's own read reported, no
     decided.get("secondary-toggle").onclick!(); await until(() => !decided.get("links-panel").hidden);
     control(decided.get("links"), "Show more project links")!.onclick!();
     await until(() => decided.get("project-choice").children.length === 2 && !decided.get("refresh").disabled);
-    assert.match(decided.get("oauth-note").textContent, /receives that denial, completes its local callback and exits back to your shell prompt/);
+    assert.match(decided.get("oauth-next").textContent, /receives that denial, completes its local callback and exits back to your shell prompt/);
     assert.doesNotMatch(decided.get("step-progress").textContent, /decide it in step 3 below/);
-    assert.equal(decided.get("step-3-state").textContent, "Reported denied");
+    assert.match(decided.get("step-progress").textContent, /it reports denied/);
   } finally { decided.restore(); }
 });
 
@@ -826,17 +1003,20 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
   const reviewed = await browser("?handoff=" + handoff("5"), { existing: true, listing: { links: [[activeRow("reviewed-link")], [activeRow("appended-link")]] } });
   try {
     reviewed.get("username").value = "reviewed-then-page"; await reviewed.submit(); await reviewed.submit();
-    reviewed.get("review").onclick!(); await until(() => !reviewed.get("complete").hidden);
+    await until(() => !reviewed.get("complete").hidden);
     const note = reviewed.get("handoff-note").textContent;
     assert.match(note, /This exact connection is displayed below/);
+    const reviews = reviewed.calls.filter(call => call.path === "connect:review").length;
     reviewed.get("secondary-toggle").onclick!(); await until(() => !reviewed.get("links-panel").hidden);
     control(reviewed.get("links"), "Show more project links")!.onclick!();
     await until(() => reviewed.get("project-choice").children.length === 2 && !reviewed.get("refresh").disabled);
     // The appended page adds a row and nothing else: the reviewed binding keeps its note,
-    // its exact record and its Authorize button.
+    // its exact record and its Authorize button, and is not reviewed again behind the human.
     assert.equal(reviewed.get("handoff-note").textContent, note, "an appended link page never replaces a post-review note");
-    assert.doesNotMatch(reviewed.get("handoff-note").textContent, /Choose your Authorized project below/);
-    for (const id of ["complete", "binding-summary", "binding-scopes", "binding-boundary", "binding-details", "review", "project-choice", "project-label"]) assert.equal(reviewed.get(id).hidden, false, id);
+    assert.equal(reviewed.calls.filter(call => call.path === "connect:review").length, reviews, "an appended link page never re-reviews a compared digest");
+    for (const id of ["complete", "handoff-actions", "binding-summary", "binding-scopes", "binding-boundary", "binding-details"]) assert.equal(reviewed.get(id).hidden, false, id);
+    // A second selectable link now exists, so the dropdown appears beside the reviewed card.
+    assert.equal(reviewed.visible("project-row"), true); assert.equal(reviewed.visible("project-label"), true);
     // What survived is still the exact page-one binding, not the row the append introduced.
     reviewed.get("complete").onclick!(); await until(() => reviewed.get("handoff-note").textContent.includes("awaiting the host"));
     assert.deepEqual(reviewed.calls.find(call => call.path === "connect:complete")?.args, { handoffId: handoff("5"), linkId: "reviewed-link", generation: 2, digest: "d".repeat(64) });
@@ -844,10 +1024,10 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
   const authorized = await browser("?handoff=" + handoff("6"), { existing: true, listing: { links: [[activeRow("bound-link")], [activeRow("later-link")]] } });
   try {
     authorized.get("username").value = "authorized-then-page"; await authorized.submit(); await authorized.submit();
-    authorized.get("review").onclick!(); await until(() => !authorized.get("complete").hidden);
+    await until(() => !authorized.get("complete").hidden);
     authorized.get("complete").onclick!(); await until(() => authorized.get("handoff-note").textContent.includes("awaiting the host"));
     const note = authorized.get("handoff-note").textContent;
-    assert.match(note, /Project authorized; awaiting the host/);
+    assert.match(note, /Not connected yet, this page is awaiting the host/);
     assert.match(authorized.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
     authorized.get("secondary-toggle").onclick!(); await until(() => !authorized.get("links-panel").hidden);
     control(authorized.get("links"), "Show more project links")!.onclick!();
@@ -858,7 +1038,8 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
     assert.match(authorized.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
     assert.doesNotMatch(authorized.get("step-progress").textContent, /complete it in step 4 below/);
     assert.equal(authorized.get("handoff-badge").textContent, "Authorized — awaiting host");
-    for (const id of ["review", "project-choice", "project-label", "project-row", "complete", "cancel", "cancel-zone"]) assert.equal(authorized.get(id).hidden, true, id);
+    assert.equal(authorized.get("handoff-hero").textContent, "Project authorized — awaiting your host");
+    for (const id of ["review", "review-error", "project-choice", "project-label", "project-row", "complete", "handoff-actions", "cancel", "cancel-zone"]) assert.equal(authorized.get(id).hidden, true, id);
   } finally { authorized.restore(); }
   // The authoritative status is still quoted verbatim, so the control, format and
   // line/paragraph separator characters in it are escaped in the sentences that quote it,
@@ -869,9 +1050,67 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
     assert.match(hostile.get("oauth-note").textContent, /already exp\\u0000ir\\u2028ed, so there is nothing to allow or deny here/);
     assert.match(hostile.get("step-progress").textContent, /it reports exp\\u0000ir\\u2028ed —/);
     assert.equal(hostile.get("oauth-badge").textContent, "Already exp\\u0000ir\\u2028ed");
-    assert.equal(hostile.get("step-3-state").textContent, "Reported exp\\u0000ir\\u2028ed");
-    for (const id of ["step-progress", "oauth-note", "oauth-summary", "oauth-badge", "step-3-state", "status"]) assert.doesNotMatch(content(hostile.get(id)), /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u, id);
+    assert.equal(hostile.get("oauth-hero").textContent, "This agent login request is already exp\\u0000ir\\u2028ed");
+    for (const id of ["step-progress", "oauth-note", "oauth-summary", "oauth-badge", "oauth-hero", "status"]) assert.doesNotMatch(content(hostile.get(id)), /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u, id);
   } finally { hostile.restore(); }
+});
+
+test("a hostile declared client name is neutralized in the hero and still marked unverified", async () => {
+  // The hero is the most prominent text on the page and it quotes an attacker-controlled
+  // label, so the escaping that protects every other sentence has to protect this one too:
+  // no control, format, line or paragraph separator may survive to blank or split the
+  // question being asked, and the amber unverified pill must still be beside it.
+  const f = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "pending" });
+  try {
+    f.get("username").value = "hostile-client"; await f.submit(); await f.submit();
+    assert.equal(f.get("oauth-hero").textContent, "Allow <img src=untrusted> declared client?");
+    assert.doesNotMatch(f.get("oauth-hero").textContent, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    assert.equal(f.visible("oauth-unverified"), true);
+    // Nothing in the hero is markup: it is one text node set through textContent.
+    assert.equal(f.get("oauth-hero").children.length, 0);
+  } finally { f.restore(); }
+  // Separators and control characters inside the label itself cannot break the question.
+  const split = await browser("?request=mcp_req_fixture", { existing: true, clientName: "ev\u2028il\u0000 client" });
+  try {
+    split.get("username").value = "split-client"; await split.submit(); await split.submit();
+    assert.equal(split.get("oauth-hero").textContent, "Allow ev\\u2028il\\u0000 client?");
+    assert.doesNotMatch(split.get("oauth-hero").textContent, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+    assert.match(content(split.get("oauth-summary")), /ev\\u2028il\\u0000 client/);
+    assert.doesNotMatch(content(split.get("oauth-summary")), /[\p{Zl}\p{Zp}]/u);
+  } finally { split.restore(); }
+  // With no label at all the hero falls back to a question that claims no identity.
+  const unnamed = await browser("?request=mcp_req_fixture", { existing: true, clientName: "" });
+  try {
+    unnamed.get("username").value = "unnamed-client"; await unnamed.submit(); await unnamed.submit();
+    assert.equal(unnamed.get("oauth-hero").textContent, "Allow agent login?");
+    assert.equal(unnamed.visible("oauth-unverified"), false, "no declared label, no unverified-label pill");
+    assert.match(content(unnamed.get("oauth-summary")), /No client label supplied/);
+  } finally { unnamed.restore(); }
+});
+
+test("the inline Copy ID beside the onboarding instruction copies the same exact identifier", async () => {
+  // First-time setup needs this exact Application user ID in a protected owner terminal
+  // before any project link exists, so the control that supplies it is offered where that
+  // instruction is read, not only behind the account popover.
+  const id = "n1725zcjtab32x7n4z97twcdns8kemrf";
+  const f = await browser("", { clipboard: true, userId: id, listing: { links: [[]] } });
+  try {
+    f.get("username").value = "onboarding"; await f.submit(); await f.submit();
+    assert.equal(f.visible("copy-user-id-inline"), true, "the onboarding control is actually on screen");
+    assert.match(f.get("link-note").textContent, /No project link exists/);
+    f.get("copy-user-id-inline").onclick!(); await until(() => f.copied.length === 1);
+    assert.deepEqual(f.copied, [id]);
+    assert.match(f.get("copy-note").textContent, /public identifier, not a credential/);
+    assert(!f.copied.some(value => /private-refresh-canary|fixture.access.signature/.test(value)));
+  } finally { f.restore(); }
+  // Once a link is selectable the inline control retires; the account menu still holds it.
+  const linked = await browser("", { clipboard: true, userId: id, listing: { links: [[activeRow("onboarded-link")]] } });
+  try {
+    linked.get("username").value = "onboarded"; await linked.submit(); await linked.submit();
+    assert.equal(linked.get("copy-user-id-inline").hidden, true);
+    linked.get("copy-user-id").onclick!(); await until(() => linked.copied.length === 1);
+    assert.deepEqual(linked.copied, [id]);
+  } finally { linked.restore(); }
 });
 
 test("line and paragraph separators are escaped in sentences and in exact records, which keep real newlines", async () => {
@@ -900,10 +1139,12 @@ test("with no request or handoff open a usable pending link is promoted to its o
   const f = await browser("");
   try {
     f.get("username").value = "pending-focus"; await f.submit(); await f.submit();
-    // Nothing else is open, so activation is the one thing this page is asking for.
+    // Nothing else is open, so activation is the one thing this page is asking for, and the
+    // one global status line and the idle step line both stay out of its way.
     assert.equal(f.get("activate-link").hidden, false);
     assert.equal(f.get("oauth").hidden, true); assert.equal(f.get("handoff").hidden, true);
-    assert.equal(f.get("step-rail").hidden, false); assert.equal(f.get("step-2-state").textContent, "Needs activation");
+    assert.equal(f.visible("status"), false); assert.equal(f.visible("step-progress"), false);
+    assert.match(f.get("activate-meta").textContent, /project · Backend backend · Agent agent \(gen 1\) · Activate in about/);
     assert.match(content(f.get("activate-summary")), /Project and backend\s+project · backend/);
     assert.match(content(f.get("activate-summary")), /Generation and source\s+generation 1 · agent/);
     assert.match(content(f.get("activate-summary")), /UTC/);
@@ -913,13 +1154,16 @@ test("with no request or handoff open a usable pending link is promoted to its o
     // The listings stay one click below it rather than above it.
     assert.equal(f.get("secondary-toggle").hidden, false); assert.equal(f.get("listing-tabs").hidden, true);
     assert.equal(f.get("links-panel").hidden, true); assert.equal(f.get("connections-panel").hidden, true);
-    assert.match(f.get("secondary-summary").textContent, /Project links \(1\) and existing connections \(1\)/);
+    assert.match(f.get("secondary-summary").textContent, /Links \(1\) & Connections \(1\) ▸/);
+    assert.equal(f.get("stage").className, "", "an open workflow keeps the narrow focused stage");
     f.get("activate-link-action").onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
     assert.deepEqual(f.calls.filter(call => call.path === "oauthAuthority:activateLink").map(call => call.args), [{ linkId: "link", generation: 1 }]);
-    // Once activated there is no workflow left, so the page becomes the tabbed management view.
-    assert.equal(f.get("activate-link").hidden, true); assert.equal(f.get("step-rail").hidden, true);
+    // Once activated there is no workflow left, so the page becomes the tabbed management
+    // view, the stage widens for it and the idle step line is finally the thing on screen.
+    assert.equal(f.get("activate-link").hidden, true);
     assert.equal(f.get("listing-tabs").hidden, false); assert.equal(f.get("secondary-toggle").hidden, true);
     assert.equal(f.get("connections-panel").hidden, false); assert.equal(f.get("links-panel").hidden, true);
+    assert.equal(f.visible("step-progress"), true); assert.equal(f.get("stage").className, "wide");
   } finally { f.restore(); }
 });
 
@@ -1034,24 +1278,32 @@ test("Cancel pending connection is demoted, separated and warns that it burns th
   const f = await browser("?handoff=" + "7".repeat(64), { existing: true, listing: { links: [[activeRow("cancellable-link")]] } });
   try {
     f.get("username").value = "cancel-warning"; await f.submit(); await f.submit();
-    // Authorize is the primary action; cancelling sits in its own separated destructive zone.
-    assert.ok(connectHtml.includes('<button id="review" type="button" class="btn btn-primary">Review exact connection</button>'));
+    // Authorize is the primary action; cancelling is a quiet destructive text control in the
+    // card footer, not a dashed red box with a paragraph of warning inside it.
     assert.ok(connectHtml.includes('<button id="complete" type="button" class="btn btn-primary" hidden>Authorize this exact project connection</button>'));
-    assert.ok(connectHtml.includes('<button id="cancel" type="button" class="btn btn-danger-ghost">Cancel pending connection</button>'));
-    // The destructive control is the last thing in the card, in its own separated zone,
-    // below the primary Authorize action rather than beside it.
+    assert.ok(connectHtml.includes('<button id="cancel" type="button" class="btn-text-danger">Cancel pending connection</button>'));
+    assert.equal(connectCss.includes(".danger-zone"), false);
+    assert.doesNotMatch(connectCss, /#cancel-zone\{[^}]*dashed/);
+    // The destructive control is the last thing in the card, separated below the primary
+    // Authorize action rather than beside it.
     assert.ok(connectHtml.indexOf('id="complete"') < connectHtml.indexOf('id="cancel-zone"'));
     assert.ok(connectHtml.indexOf('id="cancel-zone"') < connectHtml.indexOf('id="cancel"'));
     assert.equal(f.get("cancel-zone").hidden, false);
     // The warning is static markup, so it is present before any read and cannot be dropped.
-    const warning = f.get("cancel-warning").textContent || connectHtml;
-    assert.match(warning, /permanently closes this host OAuth login grant/);
-    assert.match(warning, /the grant is burned, this attempt cannot be revived/);
-    assert.match(warning, /fresh host login \(codex mcp login or claude mcp login\) is required to start again/);
+    // It is one concise sentence pair that still keeps every claim the human needs.
+    const warning = connectHtml.slice(connectHtml.indexOf('id="cancel-warning"'), connectHtml.indexOf("</span>", connectHtml.indexOf('id="cancel-warning"')));
+    assert.match(warning, /Closes this host login grant/);
+    assert.match(warning, /it cannot be revived and a fresh host login \(codex mcp login or claude mcp login\) is required to start again/);
     assert.match(warning, /does not disconnect any established connection/);
+    assert.ok(warning.split(/\s+/).length < 35, "the warning stays concise");
     f.get("cancel").onclick!(); await until(() => f.get("handoff-note").textContent.includes("cancelled"));
+    // One calm card states the outcome: no banner above it, no empty action bar below it.
     assert.equal(f.get("cancel-zone").hidden, true);
     assert.equal(f.get("handoff-badge").textContent, "Cancelled");
+    assert.equal(f.get("handoff-hero").textContent, "This connection attempt was cancelled");
+    assert.equal(f.get("handoff").className, "focus-card calm");
+    assert.equal(f.visible("status"), false); assert.equal(f.visible("step-progress"), false);
+    assert.equal(f.visible("handoff-actions"), false); assert.equal(f.visible("handoff-meta"), false);
     assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
   } finally { f.restore(); }
 });
@@ -1061,9 +1313,18 @@ test("the Authorized project label is hidden in every state that hides its selec
   // choice, so the label, its row, the select and Review are only ever shown together.
   const paired = (f: { get(id: string): Element }, where: string) => {
     const hidden = f.get("project-choice").hidden;
-    for (const id of ["project-row", "project-label", "review"]) assert.equal(f.get(id).hidden, hidden, `${id} tracks the select ${where}`);
+    for (const id of ["project-row", "project-label"]) assert.equal(f.get(id).hidden, hidden, `${id} tracks the select ${where}`);
   };
-  const f = await browser("?handoff=" + "8".repeat(64), { existing: true, listing: { links: [[activeRow("paired-link")]] } });
+  // One selectable link is the common case and needs no dropdown at all, so the whole row is
+  // withheld; two make it a real choice and bring the row, its label and the select back.
+  const single = await browser("?handoff=" + "8".repeat(64), { existing: true, listing: { links: [[activeRow("only-link")]] } });
+  try {
+    single.get("username").value = "single-link"; await single.submit(); await single.submit();
+    await until(() => !single.get("complete").hidden);
+    paired(single, "with one selectable link"); assert.equal(single.get("project-choice").hidden, true);
+    assert.equal(single.get("project-choice").children.length, 1, "the hidden select still holds the exact link");
+  } finally { single.restore(); }
+  const f = await browser("?handoff=" + "8".repeat(64), { existing: true, listing: { links: [[activeRow("paired-link"), { ...activeRow("second-paired-link"), generation: 5 }]] } });
   try {
     f.get("username").value = "paired-label"; await f.submit(); await f.submit();
     paired(f, "while pending"); assert.equal(f.get("project-choice").hidden, false);
@@ -1081,6 +1342,70 @@ test("the Authorized project label is hidden in every state that hides its selec
     signedOut.get("signout").onclick!(); await until(() => !signedOut.get("login").disabled);
     paired(signedOut, "after sign out");
   } finally { signedOut.restore(); }
+});
+
+// The duplicate-banner regression this redesign exists to remove: the page used to stack a
+// global status line, a four-box stepper rail and a step-progress callout above a focus card
+// that already said the same thing, and left an empty bordered action bar under every
+// terminal card. Each focus card is exercised here and must own its state alone.
+test("no banner above a focus card repeats what that card already states, and no terminal card leaves an empty action bar", async () => {
+  const quiet = (f: { visible(target: string): boolean }, where: string) => {
+    assert.equal(f.visible("status"), false, `no status banner ${where}`);
+    assert.equal(f.visible("step-progress"), false, `no step line ${where}`);
+  };
+  // Step 1, signed out: the card carries its own guidance.
+  const signin = await browser("");
+  try {
+    quiet(signin, "on the sign-in card");
+    assert.equal(signin.get("signin").hidden, false);
+    assert.match(signin.get("signin-note").textContent, /No project authority is granted by login/);
+  } finally { signin.restore(); }
+  // Step 2, the promoted activation card.
+  const activate = await browser("");
+  try {
+    activate.get("username").value = "no-banner-activate"; await activate.submit(); await activate.submit();
+    assert.equal(activate.get("activate-link").hidden, false);
+    quiet(activate, "on the activation card");
+  } finally { activate.restore(); }
+  // Steps 3 and 4 open together, then the reviewed step 4, then an authorized step 4.
+  const both = await browser("?request=mcp_req_fixture&handoff=" + "0".repeat(64), { existing: true, listing: { links: [[activeRow("quiet-banner-link")]] } });
+  try {
+    both.get("username").value = "no-banner-workflow"; await both.submit(); await both.submit();
+    await until(() => !both.get("complete").hidden);
+    quiet(both, "with steps 3 and 4 open");
+    // A ready link leaves no warning either, so neither card carries a second message.
+    assert.equal(both.visible("oauth-note"), false);
+    assert.equal(both.visible("review-error"), false);
+    both.get("complete").onclick!(); await until(() => both.get("handoff-note").textContent.includes("awaiting the host"));
+    quiet(both, "after authorizing");
+    assert.equal(both.visible("handoff-actions"), false, "an authorized card leaves no empty action bar");
+  } finally { both.restore(); }
+  // Every terminal and unavailable step 4 state: one calm card, nothing above, nothing empty below.
+  for (const terminal of ["cancelled", "expired", "connected", "authorized_awaiting_host", "revoked"] as const) {
+    const f = await browser("?handoff=" + "0".repeat(64), { existing: true, listing: { links: [[activeRow("terminal-link")]] } });
+    try {
+      f.setState(terminal);
+      f.get("username").value = "terminal-" + terminal; await f.submit(); await f.submit();
+      quiet(f, `on the ${terminal} card`);
+      assert.equal(f.get("handoff").className, "focus-card calm", terminal);
+      assert.equal(f.visible("handoff-actions"), false, `no empty action bar on ${terminal}`);
+      assert.equal(f.visible("project-row"), false, terminal);
+      assert.equal(f.visible("cancel-zone"), false, terminal);
+      assert.equal(f.visible("binding-details"), false, terminal);
+      assert.ok(f.get("handoff-hero").textContent.length > 0, terminal);
+      assert.equal(f.calls.some(call => call.path === "connect:review"), false, `a settled handoff is never auto-reviewed (${terminal})`);
+    } finally { f.restore(); }
+  }
+  // A refused connect:status is the same contract: one card, no banner, no empty bar.
+  const refused = await browser("?handoff=" + "0".repeat(64), { existing: true });
+  try {
+    refused.setFailStatus(true);
+    refused.get("username").value = "refused-handoff"; await refused.submit(); await refused.submit();
+    quiet(refused, "on the unavailable card");
+    assert.equal(refused.get("handoff-hero").textContent, "This handoff is no longer available");
+    assert.equal(refused.get("handoff-badge").textContent, "Unavailable");
+    assert.equal(refused.visible("handoff-actions"), false);
+  } finally { refused.restore(); }
 });
 
 test("every rendered element ID is reachable from the page script or stylesheet, and the script reaches for no absent element", async () => {

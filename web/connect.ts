@@ -22,6 +22,11 @@ const text = (id: string, value: string) => { $(id).textContent = value; };
 // A compact surface carries no empty boxes: an advisory line is hidden while it has
 // nothing authoritative to say instead of reserving blank space above the focus card.
 const note = (id: string, value: string) => { $(id).textContent = value; $(id).hidden = !value; };
+// The one global status line. It is deliberately not a second copy of whatever the open
+// focus card already says: it carries only a transient event no card owns — initial load,
+// sign out, a disconnect receipt, an uncertain outcome, an unsupported browser or a locally
+// cancelled passkey prompt — and is hidden again the moment a card owns the state.
+const announce = (value: string) => note("status", value);
 // Every server-returned string reaches the DOM through textContent, so none of it can
 // execute. Control, format and line/paragraph separators are still escaped wherever such a
 // string is read as part of a sentence, so a status, label or identifier cannot blank, hide
@@ -30,8 +35,8 @@ const note = (id: string, value: string) => { $(id).textContent = value; $(id).h
 const escapeCharacter = (character: string) => `\\u${character.codePointAt(0)!.toString(16).padStart(4, "0")}`;
 const cleanText = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, escapeCharacter);
 const display = (value: unknown) => JSON.stringify(value, null, 2).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character => character === "\n" ? character : escapeCharacter(character));
-// The identity strip shows a readable head and tail; the exact full ID stays inspectable in
-// the expandable beside it and is what Copy ID copies, so no truncation can be mistaken
+// The account pill shows a readable head and tail; the exact full ID stays inspectable in
+// the popover behind it and is what Copy ID copies, so no truncation can be mistaken
 // for the value compared against an owner link plan.
 const truncateId = (value: string) => value.length <= 20 ? value : `${value.slice(0, 8)}…${value.slice(-6)}`;
 export function decode64(value: string): Uint8Array<ArrayBuffer> { return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(value.length / 4) * 4, "=")), c => c.charCodeAt(0)); }
@@ -76,19 +81,30 @@ export function expiryDescription(value: unknown, now = Date.now()): string {
   const relative = minutes <= 0 ? "deadline reached by this browser's clock" : minutes >= 60 ? `about ${unit(Math.floor(minutes / 60), "hour")} ${unit(minutes % 60, "minute")} remaining` : `about ${unit(minutes, "minute")} remaining`;
   return `${deadline} · ${relative} (browser-clock estimate)`;
 }
+// The one-line meta strip carries a deliberately approximate deadline and says so. The
+// exact UTC instant stays in the card's own Exact details disclosure, so nothing is hidden:
+// this only keeps the scannable line from becoming a second timestamp to compare.
+export function briefExpiry(value: unknown, now = Date.now()): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isFinite(new Date(value).getTime())) return "expiry unavailable";
+  const minutes = Math.ceil((value - now) / 60_000);
+  if (minutes <= 0) return "deadline reached (browser clock)";
+  if (minutes >= 60) return `in about ${Math.round(minutes / 60)}h (browser clock)`;
+  return `in about ${minutes}m (browser clock)`;
+}
+// The crisp next step for a settled handoff. The hero headline above it already names the
+// outcome, so none of these repeats it: each is the one thing left to do.
 function stateMessage(state: string): string {
-  const states: Record<string, string> = { pending: "Pending: review and authorize the exact project connection.", authorized_awaiting_host: "Project authorized; awaiting the host. This is not connected yet: return to your interactive host chat session (Codex or Claude Code) and ask \"Finish connecting Coord again, then show its current project status.\" Nothing is connected until that host check actually runs.", connected: "Connected: the host bound this exact project and completed a real status read.", cancelled: "This pending connection was cancelled. It cannot be revived; start a new attempt in chat.", expired: "This attempt expired or its authority is unavailable. Start a new attempt in chat.", revoked: "This connection is revoked. Its next protected operation is refused." };
+  const states: Record<string, string> = { pending: "Review and authorize the exact project connection.", authorized_awaiting_host: "Not connected yet, this page is awaiting the host: return to your interactive host chat session (Codex or Claude Code) and ask \"Finish connecting Coord again, then show its current project status.\" Nothing is connected until that host check runs.", connected: "Connected: the host bound this exact project and completed a real status read.", cancelled: "This attempt was cancelled and cannot be revived: start a new attempt in your interactive host chat. No established connection was affected.", expired: "This attempt expired or its authority is unavailable: start a new attempt in your interactive host chat.", revoked: "This connection is revoked. Its next protected operation is refused." };
   return states[state] ?? "Connection state is uncertain. Refresh authoritative status before retrying.";
 }
-// The global status line sits above the focus card, so it stays one short sentence and never
-// repeats the focus card's own callout verbatim. The detailed, exact wording of a handoff
-// state lives in #handoff-note, where the human is actually deciding.
-function shortState(state: string): string {
-  const states: Record<string, string> = { pending: "A pending project connection is open on this page.", authorized_awaiting_host: "Project consent is recorded. Not connected until your host binds it.", connected: "Connected: the host bound this exact project and completed a real status read.", cancelled: "This pending connection was cancelled and cannot be revived.", expired: "This attempt expired or its authority is unavailable.", revoked: "This connection is revoked. Its next protected operation is refused." };
-  return states[state] ?? "Connection state is uncertain. Refresh authoritative status before retrying.";
+// One calm headline per settled outcome, so a terminal card states what happened instead of
+// stacking a banner above the card that repeats it.
+function stateHero(state: string): string {
+  const heroes: Record<string, string> = { authorized_awaiting_host: "Project authorized — awaiting your host", connected: "This exact project connection is bound", cancelled: "This connection attempt was cancelled", expired: "This connection attempt expired", revoked: "This connection is revoked" };
+  return heroes[state] ?? "This connection's state is uncertain";
 }
 function stateBadge(state: string): [string, Tone] {
-  if (state === "pending") return ["Ready to review", "info"];
+  if (state === "pending") return ["Ready to authorize", "info"];
   if (state === "authorized_awaiting_host") return ["Authorized — awaiting host", "ok"];
   if (state === "connected") return ["Connected", "ok"];
   if (state === "cancelled") return ["Cancelled", "muted"];
@@ -117,6 +133,10 @@ const handoffUnavailableNote = "This handoff's connection is no longer active fo
 // absent, name a project selector, or send the human to a second account.
 const linkListingUnavailable = "The project link listing could not be read, so no project link is shown or selectable and nothing here claims a link is absent. Choose Reload project links under 2. Project links to read the first page again.";
 const reviewedHandoffNote = "This exact connection is displayed below. Compare the project, backend, agent access source and absolute deadline, then choose Authorize this exact project connection. Nothing is bound until that click.";
+// Step 4 reviews itself, so a review that did not succeed must withdraw the decision rather
+// than leave an Authorize button standing over a binding this page never displayed.
+const reviewFailedNote = "The exact connection for this selection could not be read, so nothing is displayed and Authorize this exact project connection stays withheld. No project is bound and nothing was cancelled. Choose Retry review.";
+const reviewMismatchNote = "The exact connection returned did not match the project link selected here, so nothing is displayed and Authorize this exact project connection stays withheld. No project is bound. Choose Retry review, or refresh authoritative status before retrying.";
 export async function startConnect(): Promise<void> {
   const configResponse = await fetch("/connect/config", { cache: "no-store", credentials: "omit" });
   if (!configResponse.ok) throw new Error("Connect origin unavailable");
@@ -151,7 +171,7 @@ export async function startConnect(): Promise<void> {
   // restated in #oauth-summary without re-reading a request that is no longer pending.
   let oauthRequest: RecordValue | undefined;
   // flow.request/flow.handoff only record that a selector was supplied in the URL. These
-  // record what its own authoritative read actually reported, so the step rail never
+  // record what its own authoritative read actually reported, so no card and no step line
   // claims an open step for a request or handoff that already resolved as unavailable,
   // expired or cancelled. handoffState is the exact server state, or undefined when the
   // read was refused.
@@ -159,14 +179,16 @@ export async function startConnect(): Promise<void> {
   let handoffStep: "absent" | "actionable" | "settled" | "unavailable" = "absent";
   let handoffState: string | undefined;
   // Held while refresh is still resolving its selectors, so the listing reads inside it do
-  // not write guidance from selector state refresh is about to replace. Every other link
-  // page read happens outside a refresh and updates guidance immediately.
+  // not write guidance from selector state refresh is about to replace, and so the one
+  // automatic step 4 review is driven by the authoritative handoff read rather than fired
+  // twice from the link page read that precedes it.
   let guidanceHeld = false;
   let linksUnavailable = false, connectionsUnavailable = false;
-  // Which listing the tabbed management view is showing, and whether the collapsed drawer
-  // that holds both listings during an active workflow is open. Both are local view state
-  // only: neither changes what was read or what any note claims.
-  let activeTab: Section = "connections", drawerOpen = false;
+  // Which listing the tabbed management view is showing, whether the human has chosen that
+  // tab themselves, and whether the collapsed drawer that holds both listings during an
+  // active workflow is open. All three are local view state only: none changes what was
+  // read or what any note claims.
+  let activeTab: Section = "connections", tabChosen = false, drawerOpen = false;
   // The exact pending link row this page would activate, used by the Activate focus card
   // promoted to the top when no request or handoff is open. It is always a row an
   // authoritative page read classified as selectable.
@@ -174,6 +196,17 @@ export async function startConnect(): Promise<void> {
   let generation = 0, controller: AbortController | undefined;
   let ceremony: { username: string; step: "register" | "authenticate"; options: unknown } | undefined;
   let reviewed: { linkId: string; generation: number; digest: string } | undefined;
+  // The exact server-derived tuple behind `reviewed`, kept separately so `reviewed` stays
+  // exactly the three fields connect:complete accepts and the one-line meta strip can still
+  // show the reviewed absolute deadline.
+  let reviewedTuple: RecordValue | undefined;
+  // Step 4 reviews itself, so two guards keep a slow answer from an earlier selection out of
+  // a newer one: the page-wide epoch, and this per-review token. A response whose token is
+  // no longer current is discarded without touching the displayed binding.
+  let reviewToken = 0, reviewFailure = false;
+  // The client label this request declared, kept so the hero can name it. It is an
+  // unverified declaration, which is why the amber pill beside it is not optional.
+  let clientLabel = "";
   const busy = (value: boolean) => { for (const button of document.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>("button,input,select")) button.disabled = value; $("signout").removeAttribute("disabled"); if (controller) $("abort").removeAttribute("disabled"); };
   const attach = async (force = false) => { const token = await auth.fetchAccessToken({ forceRefreshToken: force }); if (!token) throw new Error("Sign in required"); client.setAuth(token); };
   const read = async (name: string, args: Record<string, Value> = {}) => { await attach(); return client.query(makeFunctionReference<"query">(name), args); };
@@ -182,13 +215,14 @@ export async function startConnect(): Promise<void> {
   const attempt = async (operation: (epoch: number) => Promise<void>) => {
     const epoch = generation; busy(true);
     try { await operation(epoch); }
-    catch { if (epoch === generation) text("status", "Outcome uncertain or request unavailable. No new permission is confirmed here. Refresh status before retrying; a submitted action may already have completed."); }
+    catch { if (epoch === generation) announce("Outcome uncertain or request unavailable. No new permission is confirmed here. Refresh status before retrying; a submitted action may already have completed."); }
     finally { if (epoch === generation) busy(false); }
   };
-  const badge = (id: string, label: string, tone: Tone) => { const element = $(id); element.className = `badge badge-${tone}`; element.textContent = cleanText(label); };
-  // A compact two-column key/value grid. Every value is escaped, and an optional badge beside
-  // it carries a verdict the human must not have to infer from prose — "Unverified label"
-  // beside a declared client name is the one that matters most.
+  const badge = (id: string, label: string, tone: Tone) => { const element = $(id); element.className = `badge badge-${tone}`; element.textContent = cleanText(label); element.hidden = !label; };
+  // A compact two-column key/value grid, now living inside each card's one Exact details
+  // disclosure. Every value is escaped, and an optional badge beside it carries a verdict
+  // the human must not have to infer from prose — "Unverified label" beside a declared
+  // client name is the one that matters most.
   type Field = [string, string, { badge?: string; tone?: Tone; mono?: boolean }?];
   function kvGrid(target: string, fields: Field[]) {
     const parent = $(target); parent.replaceChildren();
@@ -201,21 +235,23 @@ export async function startConnect(): Promise<void> {
       cell.append(key); cell.append(detail); parent.append(cell);
     }
   }
-  // One scannable row per permission: the raw scope name beside its plain-English purpose,
-  // from the one shared definition. An empty set is reported, never rendered as nothing.
+  // One scannable line per permission: a check, its plain-English purpose and the raw scope
+  // name, from the one shared definition. An empty set is reported, never rendered as
+  // nothing, and nothing here is nested in a second box.
   function scopeRows(target: string | HTMLElement, scopes: unknown) {
     const parent = typeof target === "string" ? $(target) : target; parent.replaceChildren();
     for (const scope of Array.isArray(scopes) ? scopes : []) {
-      const row = document.createElement("div"); row.className = "scope-row";
-      const code = document.createElement("code"); code.className = "scope-code"; code.textContent = cleanText(String(scope));
-      const purpose = document.createElement("span"); purpose.className = "scope-desc"; purpose.textContent = cleanText(scopeDescription(String(scope)));
-      row.append(code); row.append(purpose); parent.append(row);
+      const row = document.createElement("div"); row.className = "perm-item";
+      const check = document.createElement("span"); check.className = "perm-check"; check.textContent = "✓";
+      const purpose = document.createElement("span"); purpose.className = "perm-desc"; purpose.textContent = cleanText(scopeDescription(String(scope)));
+      const code = document.createElement("code"); code.className = "perm-code"; code.textContent = cleanText(String(scope));
+      row.append(check); row.append(purpose); row.append(code); parent.append(row);
     }
     if (!parent.children.length) { const empty = document.createElement("p"); empty.className = "scope-empty"; empty.textContent = "No operations are listed. Refresh authoritative status before continuing."; parent.append(empty); }
   }
-  // One compact record card: an exact title, a status badge, short metadata, one concise
-  // explanation and the exact selectors in an expandable. The explanation is deliberately
-  // one sentence per state rather than the same paragraph repeated on every card.
+  // One compact record card: an exact title, a glowing status badge, short metadata, one
+  // concise explanation and the exact selectors in an expandable. The explanation is
+  // deliberately one sentence per state rather than the same paragraph on every card.
   function recordCard(parent: HTMLElement, options: { title: string; badge: string; tone: Tone; meta: string[]; explanation: string; details: unknown; scopes?: unknown; dim?: boolean; action?: { label: string; run: () => void } }) {
     const card = document.createElement("div"); card.className = options.dim ? "record-card dim" : "record-card";
     const top = document.createElement("div"); top.className = "record-top";
@@ -229,8 +265,8 @@ export async function startConnect(): Promise<void> {
     for (const entry of options.meta) { const span = document.createElement("span"); span.textContent = cleanText(entry); meta.append(span); }
     card.append(meta);
     const explanation = document.createElement("p"); explanation.className = "record-note"; explanation.textContent = options.explanation; card.append(explanation);
-    if (options.scopes !== undefined) { const list = document.createElement("div"); list.className = "scope-list"; scopeRows(list, options.scopes); card.append(list); }
-    const exact = document.createElement("details"); exact.className = "exact";
+    if (options.scopes !== undefined) { const list = document.createElement("div"); list.className = "perm-block"; scopeRows(list, options.scopes); card.append(list); }
+    const exact = document.createElement("details"); exact.className = "micro-details";
     const summary = document.createElement("summary"), pre = document.createElement("pre");
     summary.textContent = "Exact record selectors and limits"; pre.textContent = display(options.details);
     exact.append(summary); exact.append(pre); card.append(exact);
@@ -243,7 +279,7 @@ export async function startConnect(): Promise<void> {
   const oauthSummary = (details: RecordValue, status: string) => {
     const [readiness, tone] = linkReadiness();
     kvGrid("oauth-summary", [
-      ["Requesting client", typeof details.clientName === "string" ? details.clientName : "No client label supplied", { badge: "Unverified label", tone: "warn" }],
+      ["Requesting client", typeof details.clientName === "string" && details.clientName ? details.clientName : "No client label supplied", { badge: "Unverified label", tone: "warn" }],
       ["Request status", status],
       ["Callback destination", typeof details.redirectUri === "string" ? details.redirectUri : "No redirect supplied", { mono: true }],
       ["Application user ID", signedInUserId, { mono: true }],
@@ -255,11 +291,28 @@ export async function startConnect(): Promise<void> {
   // rewritten with the pending note rather than left asserting a readiness that no longer
   // holds. A decided request keeps the summary its decision wrote.
   const oauthSummaryRefresh = () => { if (oauthRequest && requestStep === "actionable") oauthSummary(oauthRequest, "pending"); };
-  // Review and the project select exist only together, so the label can never outlive the
-  // control it names: an orphaned "Authorized project" label beside no select is exactly
-  // what a human reads as a missing dropdown rather than a withdrawn choice.
-  const showPicker = (visible: boolean) => { show("project-row", visible); show("project-label", visible); show("project-choice", visible); show("review", visible); };
-  const hideReview = () => { reviewed = undefined; show("binding-summary", false); show("binding-scopes", false); show("binding-boundary", false); show("binding-details", false); ($("binding-details") as HTMLDetailsElement).open = false; show("complete", false); };
+  // The decision chrome of step 3. While the request is still open the hero asks the one
+  // question, the amber pill marks the client label as an unverified declaration and the
+  // four-dot indicator shows where this sits; once it is decided or dead the hero states
+  // that outcome instead and the card goes calm.
+  const oauthChrome = () => {
+    const actionable = requestStep === "actionable";
+    show("oauth-dots", actionable);
+    show("oauth-sub", actionable);
+    show("oauth-scopes", actionable);
+    show("oauth-unverified", actionable && clientLabel !== "");
+    $("oauth").className = actionable ? "focus-card" : "focus-card calm";
+    show("oauth-actions", !$("oauth-approve").hidden || !$("oauth-deny").hidden || !$("return-client").hidden);
+    text("oauth-boundary", actionable ? `Never approves rules · ${linkReadiness()[0]}` : "Never approves rules");
+  };
+  const oauthHero = (value: string) => { text("oauth-hero", cleanText(value)); };
+  // One selector row, shown only where a choice actually exists: a single active link needs
+  // no dropdown at all, so the row, its label and the select appear together only when two
+  // or more are selectable on a pending handoff. A hidden row never leaves an orphaned
+  // "Authorized project" label standing beside no control.
+  const showPicker = (visible: boolean) => { for (const id of ["project-row", "project-label", "project-choice"]) show(id, visible); };
+  const handoffActions = () => { show("handoff-actions", !$("complete").hidden || !$("review").hidden); };
+  const hideReview = () => { reviewed = undefined; reviewedTuple = undefined; show("binding-summary", false); show("binding-scopes", false); show("binding-details", false); ($("binding-details") as HTMLDetailsElement).open = false; show("complete", false); handoffActions(); };
   // Links and connections page independently: one section's failure or volume never
   // disables the other, and Disconnect stays reachable when link listing fails.
   const selectableLinks = new Map<string, Link>();
@@ -267,7 +320,7 @@ export async function startConnect(): Promise<void> {
   const counts = { links: 0, usable: 0, connections: 0 };
   const footers: Record<Section, HTMLElement> = { links: document.createElement("div"), connections: document.createElement("div") };
   const connectionNote = document.createElement("p");
-  for (const key of ["links", "connections"] as const) footers[key].className = "action-group";
+  for (const key of ["links", "connections"] as const) footers[key].className = "action-bar";
   connectionNote.className = "note";
   connectionNote.hidden = true;
   // Inline guidance reads the link rows actually rendered for this signed-in user. It
@@ -275,11 +328,17 @@ export async function startConnect(): Promise<void> {
   // unread page is never reported as an absence and no note implies live authority.
   const availability = () => linksUnavailable ? "unavailable" as const : selectableLinks.size ? "active" as const : counts.usable ? "pending" as const : "none" as const;
   const unreadLinkPages = () => cursors.links ? " More project link pages are unread: choose Show more project links under 2. Project links to continue reading your exact recorded links." : "";
+  // The link this page would review: the select is the single source of truth even while it
+  // is hidden, because one active link still populates it.
+  const chosenLink = () => selectableLinks.get(($("project-choice") as HTMLSelectElement).value) ?? (selectableLinks.size === 1 ? [...selectableLinks.values()][0] : undefined);
+  // What the card is describing: a reviewed binding keeps naming its own exact link even if
+  // the select has moved on, so a hero can never name a project the displayed digest is not for.
+  const displayLink = () => (reviewed ? selectableLinks.get(reviewed.linkId) : undefined) ?? chosenLink();
   // One sentence, two entry points: an owner link plan is recorded against one exact
   // Application user ID, and an OAuth grant stays bound to whoever approves it, so a link
   // installed for another username is reached by signing that account in, never by moving
   // this grant. Copy ID is named because comparing that exact ID is the first check.
-  const otherAccount = "Choose Copy ID above to compare this exact Application user ID with the owner link plan. If the link was installed for another username or account, start a fresh host mcp login signed in as that account: an OAuth grant stays bound to the user who approved it and cannot be moved to another Application user ID.";
+  const otherAccount = "Choose Copy ID in the account menu above to compare this exact Application user ID with the owner link plan. If the link was installed for another username or account, start a fresh host mcp login signed in as that account: an OAuth grant stays bound to the user who approved it and cannot be moved to another Application user ID.";
   // A status this page did not expect is still reported verbatim rather than guessed at,
   // so no vocabulary assumption can turn a decided or dead request into an open step.
   const requestSentence = () => requestStep === "actionable" ? "An agent authorization request is open on this page: decide it in step 3 below."
@@ -289,10 +348,11 @@ export async function startConnect(): Promise<void> {
     : handoffState === "authorized_awaiting_host" ? "Step 4 is authorized on this page and is waiting for your host, so nothing further happens here until that host check runs."
     : handoffState === "connected" ? "Step 4 is complete for this handoff and a real host status read confirmed it."
     : "The project handoff on this page is no longer available, so step 4 cannot be completed with it: start a new attempt in your interactive host chat.";
-  // The rail carries the fixed shape of the four steps, so this line carries only what an
-  // authoritative read actually reported. Each present selector describes its own resolved
-  // state, so neither is implied by the other and a decided or dead selector is never
-  // reported as an open step.
+  // The idle management view has no focus card to carry state, so this one line carries what
+  // an authoritative read actually reported. Each present selector describes its own
+  // resolved state, so neither is implied by the other and a decided or dead selector is
+  // never reported as an open step. While a focus card is open this line stays hidden:
+  // repeating the card's own message above it is exactly the duplicate banner being removed.
   const stepProgress = () => {
     const where = availability() === "unavailable" ? linkListingUnavailable : availability() === "active" ? "An active project link is listed for this account." : availability() === "pending" ? `A project link for Application user ID ${signedInUserId} still needs Activate this project link.` : `No selectable project link is listed for Application user ID ${signedInUserId}.`;
     const parts = [...(requestStep === "absent" ? [] : [requestSentence()]), ...(handoffStep === "absent" ? [] : [handoffSentence()])];
@@ -300,32 +360,31 @@ export async function startConnect(): Promise<void> {
     return `${where} ${next}${unreadLinkPages()}`;
   };
   const oauthPendingNote = () => {
-    const warning = availability() === "active" ? ""
-      : availability() === "unavailable" ? ` Warning: ${linkListingUnavailable}`
-      : availability() === "pending" ? " Warning: this account's project link is not active yet. Choose Activate this project link under 2. Project links, or step 4 will have no project to bind."
-      : ` Warning: Application user ID ${signedInUserId} has no selectable project link, so step 4 would have nothing to bind. ${otherAccount}`;
-    return `Allowing this request only authenticates the requesting host client for Application user ID ${signedInUserId}. It connects no project: step 4 binds one exact project.${warning}${unreadLinkPages()}`;
+    if (availability() === "active") return "";
+    const warning = availability() === "unavailable" ? linkListingUnavailable
+      : availability() === "pending" ? "This account's project link is not active yet. Choose Activate this project link under 2. Project links, or step 4 will have no project to bind."
+      : `Application user ID ${signedInUserId} has no selectable project link, so step 4 would have nothing to bind. ${otherAccount}`;
+    return `Warning: ${warning}${unreadLinkPages()}`;
   };
   const pendingHandoffNote = () => availability() === "active"
-    ? `Choose your Authorized project below, choose Review exact connection, then choose Authorize this exact project connection. That click is what binds one exact project to this host grant.${unreadLinkPages()}`
+    ? `Reading the exact server-derived connection for this project link…${unreadLinkPages()}`
     : availability() === "unavailable"
     ? `No project is selectable here while that listing is unread, so there is nothing to review or authorize yet. ${linkListingUnavailable}`
     : availability() === "pending"
-      ? `A project link for this account is not active yet. Choose Activate this project link under 2. Project links, then return here and choose Review exact connection followed by Authorize this exact project connection.${unreadLinkPages()}`
+      ? `A project link for this account is not active yet. Choose Activate this project link under 2. Project links, then return here: this step reads the exact connection for you.${unreadLinkPages()}`
       : `Application user ID ${signedInUserId} has no selectable project link, so there is nothing to authorize here yet. Install and activate an owner link plan for this exact ID. ${otherAccount}${unreadLinkPages()}`;
   const handoffNote = (state: string) => state === "pending" ? pendingHandoffNote() : stateMessage(state);
-  // The rail reports exactly what each step's own authoritative read said. It replaces a
-  // wall of prose, so a pill never claims a step is open when its selector already resolved.
-  const steps: [string, string][] = [["step-1", "step-1-state"], ["step-2", "step-2-state"], ["step-3", "step-3-state"], ["step-4", "step-4-state"]];
-  const pill = (index: number, tone: "done" | "current" | "warn" | "idle", state: string) => { const [pillId, stateId] = steps[index]!; $(pillId).className = `step-pill ${tone}`; text(stateId, cleanText(state)); };
-  const railState = () => {
-    pill(0, "done", "Signed in");
-    const where = availability();
-    pill(1, where === "active" ? "done" : where === "pending" ? "current" : "warn", where === "active" ? "Active link ready" : where === "pending" ? "Needs activation" : where === "unavailable" ? "Listing unread" : "No selectable link");
-    pill(2, requestStep === "actionable" ? "current" : requestStep === "settled" ? "done" : requestStep === "unavailable" ? "warn" : "idle",
-      requestStep === "absent" ? "Not open on this page" : requestStep === "actionable" ? "Awaiting your decision" : requestStep === "settled" ? `Reported ${cleanText(requestStatus)}` : "Unavailable or expired");
-    pill(3, handoffStep === "actionable" ? "current" : handoffStep === "settled" ? "done" : handoffStep === "unavailable" ? "warn" : "idle",
-      handoffStep === "absent" ? "Not open on this page" : handoffStep === "actionable" ? "Awaiting your decision" : handoffState === "connected" ? "Connected" : handoffState === "authorized_awaiting_host" ? "Awaiting host" : "Unavailable");
+  // The binding chrome of step 4. One hero names the exact project being connected, one
+  // meta strip carries backend, agent source, generation and the approximate deadline, and a
+  // settled handoff goes calm with its outcome in the hero and nothing stacked above it.
+  const handoffChrome = (state: string | undefined) => {
+    const pending = state === "pending";
+    $("handoff").className = pending ? "focus-card" : "focus-card calm";
+    show("handoff-dots", pending);
+    const link = displayLink();
+    text("handoff-hero", cleanText(state === undefined ? "This handoff is no longer available" : pending ? link ? `Connect ${link.projectId}` : "Bind one exact project" : stateHero(state)));
+    note("handoff-meta", pending && link ? cleanText(`Backend ${link.backendId} · Agent ${link.sourceCredentialId} (gen ${link.generation}) · Access ends ${briefExpiry(reviewedTuple ? reviewedTuple.absoluteExpiresAt : link.expiresAt)}`) : "");
+    handoffActions();
   };
   const unread = (key: Section) => key === "links" ? linksUnavailable : connectionsUnavailable;
   // An unread listing is not an empty one. A section whose page read failed reports
@@ -345,29 +404,38 @@ export async function startConnect(): Promise<void> {
       text(id, tabLabel(key)); $(id).className = tabClass(key);
       $(id).setAttribute("aria-pressed", activeTab === key ? "true" : "false");
     }
-    text("secondary-summary", `Project links (${sectionCount("links")}) and existing connections (${sectionCount("connections")})`);
+    text("secondary-summary", `Links (${sectionCount("links")}) & Connections (${sectionCount("connections")}) ▸`);
     const failed = linksUnavailable || connectionsUnavailable;
+    $("secondary-toggle").className = failed ? "drawer-toggle failed" : "drawer-toggle";
     note("secondary-badge", !failed ? "" : linksUnavailable && connectionsUnavailable ? "Both listings failed to read" : linksUnavailable ? "Project link listing failed to read" : "Connection listing failed to read");
+    // First-time setup needs this exact ID in an owner terminal before any link exists, so
+    // Copy ID is offered inline right where that instruction is read, not only in the menu.
+    show("copy-user-id-inline", availability() === "none" && !!signedInUserId);
   };
-  // Workflow-first placement. Whatever the human opened renders above the fold; the two
-  // listings collapse into one drawer below it during a workflow and become tabs when none
-  // is open. Section visibility for steps 3 and 4 is still owned by their authoritative
-  // reads, so this reads it rather than deciding it.
+  // Workflow-first placement. Whatever the human opened renders as the one centred focus
+  // card; the two listings collapse into a quiet drawer below it during a workflow and
+  // become tabs when none is open. The stage widens only for those listings. Section
+  // visibility for steps 3 and 4 is still owned by their authoritative reads, so this reads
+  // it rather than deciding it.
   const layout = () => {
     const oauthOpen = !$("oauth").hidden, handoffOpen = !$("handoff").hidden;
     const activateOpen = !oauthOpen && !handoffOpen && pendingActivation !== undefined;
     show("activate-link", activateOpen);
     const workflow = oauthOpen || handoffOpen || activateOpen;
-    show("step-rail", workflow);
     show("secondary-toggle", workflow);
     show("listing-tabs", !workflow);
     show("links-panel", workflow ? drawerOpen : activeTab === "links");
     show("connections-panel", workflow ? drawerOpen : activeTab === "connections");
     $("secondary-toggle").setAttribute("aria-expanded", drawerOpen ? "true" : "false");
+    // The step line belongs to the idle management view only. A focus card already states
+    // its own state, so repeating it above the card is the duplicate banner being removed.
+    show("step-progress", !workflow && !$("secondary").hidden && !!$("step-progress").textContent);
+    $("stage").className = !$("secondary").hidden && (workflow ? drawerOpen : true) ? "wide" : "";
     listingChrome();
   };
   const renderActivation = () => {
     const link = pendingActivation; if (!link) return;
+    note("activate-meta", cleanText(`${link.projectId} · Backend ${link.backendId} · Agent ${link.sourceCredentialId} (gen ${link.generation}) · Activate ${briefExpiry(link.activationExpiresAt)}`));
     kvGrid("activate-summary", [
       ["Project and backend", `${link.projectId} · ${link.backendId}`, { mono: true }],
       ["Generation and source", `generation ${link.generation} · ${link.sourceCredentialId}`, { mono: true }],
@@ -385,27 +453,28 @@ export async function startConnect(): Promise<void> {
   // unread-pages sentence disappears as soon as the final page is read.
   const refreshGuidance = () => {
     if (guidanceHeld || !signedInUserId) return;
-    note("step-progress", stepProgress());
-    railState();
+    text("step-progress", stepProgress());
     renderActivation();
     // Only a request still awaiting this human's decision is rewritten: once Return to
     // requesting client is rendered, its numbered instructions must survive a later read.
-    if (!$("oauth").hidden && requestStep === "actionable" && $("return-client").hidden) { text("oauth-note", oauthPendingNote()); oauthSummaryRefresh(); }
+    if (!$("oauth").hidden && requestStep === "actionable" && $("return-client").hidden) { note("oauth-note", oauthPendingNote()); oauthSummaryRefresh(); oauthChrome(); }
     if (!$("handoff").hidden && handoffState === "pending") {
-      // Review and the project select exist only while a link is actually selectable, so a
-      // cleared or unread listing withdraws them rather than leaving a control that refuses.
+      // The selector exists only while two or more links are actually selectable, so a
+      // cleared or unread listing withdraws it rather than leaving a control that refuses.
       const selectable = selectableLinks.size > 0;
       // An exact binding already reviewed in this tab keeps its own note and its Authorize
       // button: the pre-review prompt must not replace a note that describes a decision the
       // human has already taken. Only an appended page can reach here with reviewed set —
       // a page-one reset and a listing failure both clear it through hideReview first — and
-      // an append only adds rows, so the reviewed link is still selectable.
-      if (reviewed === undefined) {
+      // an append only adds rows, so the reviewed link is still selectable. A review that
+      // failed keeps its own withheld-Authorize note for the same reason.
+      if (reviewed === undefined && !reviewFailure) {
         text("handoff-note", pendingHandoffNote());
-        badge("handoff-badge", "Ready to review", "info");
+        if (selectable) badge("handoff-badge", "Reading the exact connection…", "info"); else badge("handoff-badge", "Nothing to authorize yet", "warn");
         if (!selectable) hideReview();
       }
-      showPicker(selectable);
+      showPicker(selectableLinks.size >= 2);
+      handoffChrome("pending");
     }
     layout();
   };
@@ -427,11 +496,11 @@ export async function startConnect(): Promise<void> {
   // page one rather than reusing a cursor whose listing is no longer trusted. The drawer is
   // opened so the reload control is visible rather than hidden behind a collapsed summary.
   const sectionFailure = (key: Section) => {
-    resetSection(key); if (key === "links") { linksUnavailable = true; hideReview(); } else connectionsUnavailable = true;
+    resetSection(key); if (key === "links") { linksUnavailable = true; hideReview(); reviewFailure = false; } else connectionsUnavailable = true;
     drawerOpen = true;
     sectionNote(key, key === "links" ? "The project link listing is unavailable or incomplete, so no link is shown or selectable here. No project permission is confirmed. Existing connections are unaffected; choose Reload project links to read the first page again." : "The connection listing is unavailable or incomplete, so no connection record is shown here. This listing failure alone neither performs nor undoes a disconnect, and confirms no permission. Choose Reload connections to read the first page again.");
     pageButton(key, key === "links" ? "Reload project links" : "Reload connections", null); attachFooter(key);
-    if (key === "links") refreshGuidance(); else layout();
+    if (key === "links") { note("review-error", ""); show("review", false); refreshGuidance(); } else layout();
   };
   const linkNote = () => sectionNote("links", counts.usable ? "Activate the exact pending generation, or choose an active link below." : cursors.links ? "No selectable project link appears on the pages read so far. Choose Show more project links to continue reading your exact recorded links." : counts.links ? "Your recorded project links are listed, but none is currently selectable. Compare the exact generation with the owner receipt in your own protected terminal; no project permission is confirmed here." : "No project link exists. Ask for a nonsecret link plan, compare this user ID, and run the protected coord connect link command in your own operator terminal. Then choose Refresh here.");
   const connectionsNote = () => { if (counts.connections) { sectionNote("connections", ""); return; } sectionNote("connections", cursors.connections ? "No connection record appears on the pages read so far. Choose Show more connections to continue reading your exact recorded connections." : "No connection record exists for this account. A host OAuth grant and exact project consent in this browser create one."); };
@@ -470,7 +539,7 @@ export async function startConnect(): Promise<void> {
       title: connection.projectId, badge: label, tone, dim: connection.revoked,
       meta: [`Recorded access deadline ${expiryDescription(connection.absoluteExpiresAt)}`],
       explanation, details: connection,
-      action: removable ? { label: "Disconnect this exact connection", run: () => { void attempt(async turn => { await mutate("oauthAuthority:revokeConnection", { connectionId: connection.connectionId }); if (turn !== generation) return; const reloaded = await loadPage("connections", null, turn); if (turn !== generation) return; text("status", !reloaded ? revokedStaleNote : cursors.connections ? revokedNote : revokedCompleteNote); await readHandoff(turn); }); } } : undefined,
+      action: removable ? { label: "Disconnect this exact connection", run: () => { void attempt(async turn => { await mutate("oauthAuthority:revokeConnection", { connectionId: connection.connectionId }); if (turn !== generation) return; const reloaded = await loadPage("connections", null, turn); if (turn !== generation) return; announce(!reloaded ? revokedStaleNote : cursors.connections ? revokedNote : revokedCompleteNote); await readHandoff(turn); }); } } : undefined,
     });
   }
   function appendRows(key: Section, rows: unknown, complete: unknown, cursor: unknown) {
@@ -486,141 +555,45 @@ export async function startConnect(): Promise<void> {
     attachFooter(key);
     if (key === "links") refreshGuidance(); else layout();
   }
-  // Reports whether this page was actually read and rendered. The failure is still
-  // absorbed into sectionFailure here, so section independence is unchanged; the verdict
-  // only lets a caller avoid describing a listing it did not read. A superseded epoch
-  // reports false as well: nothing was rendered for this turn.
-  async function loadPage(key: Section, cursor: string | null, epoch: number): Promise<boolean> {
-    try {
-      const result = object(await read(key === "links" ? "connect:linkPage" : "connect:connectionPage", cursor === null ? {} : { cursor }));
-      if (epoch !== generation) return false;
-      if (cursor === null) { resetSection(key); if (key === "links") hideReview(); }
-      appendRows(key, result[key], result.complete, result.nextCursor);
-      return true;
-    } catch { if (epoch === generation) sectionFailure(key); return false; }
-  }
-  // Disconnecting the connection bound to the handoff open in this tab leaves
-  // connect:status refusing that revoked row. Reading it again here is what stops the
-  // handoff note from keeping an earlier "Connected" claim, and a refusal is reported as an
-  // inactive handoff rather than failing the whole refresh or the confirmed disconnect.
-  // Returns the authoritative state, or undefined when the read was refused or superseded.
-  async function readHandoff(epoch: number): Promise<string | undefined> {
-    if (!flow.handoff) { handoffStep = "absent"; handoffState = undefined; return undefined; }
-    let status: RecordValue;
-    try { status = object(await read("connect:status", { handoffId: flow.handoff })); }
-    catch {
-      if (epoch !== generation) return undefined;
-      handoffStep = "unavailable"; handoffState = undefined;
-      show("handoff", true); hideReview(); showPicker(false); show("cancel", false); show("cancel-zone", false);
-      badge("handoff-badge", "Unavailable", "danger");
-      text("handoff-note", handoffUnavailableNote); refreshGuidance(); return undefined;
-    }
-    if (epoch !== generation) return undefined;
-    const state = String(status.state);
-    handoffState = state;
-    handoffStep = state === "pending" ? "actionable" : state === "authorized_awaiting_host" || state === "connected" ? "settled" : "unavailable";
-    show("handoff", true);
-    // An unrelated disconnect elsewhere on the page re-reads this handoff, so a binding this
-    // human already reviewed keeps its note, its badge and its Authorize button: only a state
-    // change retracts them. Rewriting a reviewed pending handoff back to the pre-review
-    // prompt would ask for a decision that was already taken.
-    if (state !== "pending" || reviewed === undefined) {
-      text("handoff-note", handoffNote(state));
-      const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone);
-    }
-    showPicker(state === "pending"); show("cancel", state === "pending"); show("cancel-zone", state === "pending");
-    refreshGuidance();
-    return state;
-  }
-  async function refresh(epoch: number, force = false) {
-    // identity supplies only the user ID and the fact that these sections exist; each
-    // listing then reads its own first page, so both start with a real cursor and
-    // either section can fail without hiding the other or Disconnect.
-    await attach(force); const current = await read("connect:identity") as Identity;
-    if (epoch !== generation) return;
-    signedInUserId = cleanText(current.userId);
-    text("user-id", truncateId(signedInUserId)); text("user-id-full", signedInUserId); note("copy-note", "");
-    show("signin", false); show("identity", true); show("secondary", true);
-    text("status", "Signed in. Login grants no project or approval authority; project access needs an exact owner-installed link.");
-    // Both selectors are resolved by their own authoritative read before any guidance is
-    // written, so the rail and the step line can describe what the server actually
-    // reported instead of only what the URL supplied. Guidance is held until then.
-    guidanceHeld = true;
-    try {
-      await loadPage("links", null, epoch);
-      await loadPage("connections", null, epoch);
-      if (epoch !== generation) return;
-      requestStep = "absent";
-      if (flow.request) {
-        const request = await read("mcpConsent:getAuthRequest", { requestId: flow.request }); if (epoch !== generation) return;
-        show("oauth", true); show("return-client", false); oauthRequest = undefined;
-        if (!request) { requestStep = "unavailable"; text("oauth-details", "This agent request is unavailable or expired. Start again from the host."); text("oauth-note", "This agent authorization request is unavailable or expired, so nothing here can be allowed or denied. Run a fresh host login (codex mcp login or claude mcp login) to produce a new request."); badge("oauth-badge", "Unavailable or expired", "danger"); kvGrid("oauth-summary", []); scopeRows("oauth-scopes", []); show("oauth-approve", false); show("oauth-deny", false); }
-        else { const details = object(request); oauthRequest = details; oauthSummary(details, String(details.status)); ($("oauth-exact") as HTMLDetailsElement).open = false; text("oauth-details", display(details)); show("oauth-approve", details.status === "pending"); show("oauth-deny", details.status === "pending");
-          if (details.status === "pending") { requestStep = "actionable"; text("oauth-note", oauthPendingNote()); badge("oauth-badge", "Awaiting your decision", "info"); }
-          else { requestStep = "settled"; requestStatus = String(details.status); const reported = cleanText(requestStatus); text("oauth-note", `This request is already ${reported}, so there is nothing to allow or deny here. OAuth approval alone binds no project: if your host is waiting, start an interactive host chat session and ask "Finish connecting Coord." to reach step 4.`); badge("oauth-badge", `Already ${reported}`, "muted"); text("status", `Agent authorization is ${reported}. OAuth approval alone does not establish a project connection.`); }
-        }
-      }
-      if (flow.handoff) { const state = await readHandoff(epoch); if (epoch !== generation) return; text("status", state === undefined ? "This handoff is no longer active for Coord. Nothing here claims it is usable." : shortState(state)); }
-      else { handoffStep = "absent"; handoffState = undefined; }
-    } finally { guidanceHeld = false; }
-    refreshGuidance();
-  }
-  $("signin-form").onsubmit = event => { event.preventDefault(); void attempt(async epoch => {
-    const username = $("username") as HTMLInputElement;
-    if (!ceremony || ceremony.username !== username.value) {
-      const start = object(await publicMutation("authSignin:startSignInWithUsernamePasskey", { username: username.value })); if (epoch !== generation) return;
-      if (start.success !== true || !["register", "authenticate"].includes(String(start.step))) throw new Error("Sign in unavailable");
-      ceremony = { username: username.value, step: start.step as "register" | "authenticate", options: start.options };
-      text("login", ceremony.step === "register" ? "Create account with passkey" : "Sign in with passkey");
-      text("status", ceremony.step === "register" ? "This username is new. Confirm it is correct, then choose Create account with passkey. The new account will have no project authority." : "This username has an account. Choose Sign in with passkey to open your authenticator."); return;
-    }
-    const selected = ceremony; ceremony = undefined; controller = new AbortController(); show("abort", true); $("abort").removeAttribute("disabled");
-    try {
-      const credential = selected.step === "register" ? await navigator.credentials.create({ publicKey: creationOptions(selected.options), signal: controller.signal }) : await navigator.credentials.get({ publicKey: requestOptions(selected.options), signal: controller.signal });
-      if (epoch !== generation) return;
-      if (!credential) { text("status", "Passkey interaction cancelled. No new session or project permission was confirmed; Continue with passkey starts a fresh challenge."); return; }
-      const response = credentialResponse(credential as PublicKeyCredential, selected.step === "register");
-      const result = object(await publicMutation(selected.step === "register" ? "authSignin:finishSignUpWithUsernamePasskey" : "authSignin:finishSignInWithUsernamePasskey", { response: response as Value, ...(selected.step === "register" ? { username: selected.username } : {}) }));
-      if (result.status !== "complete") throw new Error("Verification unavailable");
-      const tokens = result.tokens as Parameters<AuthClient["setSession"]>[0];
-      if (epoch !== generation) { if ("refreshToken" in tokens) void revokeSession(tokens.refreshToken); return; }
-      sessionChange = sessionChange.catch(() => undefined).then(async () => { if (epoch !== generation) { if ("refreshToken" in tokens) await revokeSession(tokens.refreshToken); return; } await auth.setSession(tokens); if (epoch !== generation) await auth.signOut(); });
-      await sessionChange; if (epoch !== generation) return; await refresh(epoch);
-    } finally { if (epoch === generation) { controller = undefined; show("abort", false); text("login", "Continue with passkey"); } }
-  }); };
-  $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); text("login", "Continue with passkey"); busy(false); text("status", "Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
-  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activeTab = "connections"; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "step-rail", "oauth", "handoff", "activate-link", "secondary", "abort"]) show(id, false); ($("user-id-exact") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("step-progress", ""); note("copy-note", ""); text("oauth-note", ""); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); text("status", "Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
-  $("refresh").onclick = () => { void attempt(epoch => refresh(epoch, true)); };
-  // Copying is local and reads only the displayed public identifier, so it stays outside
-  // attempt and never claims a server outcome. It copies the exact full ID rather than the
-  // truncated chip. A browser or fixture with no Clipboard API is told to copy manually
-  // rather than left with a silently dead control.
-  $("copy-user-id").onclick = () => { void (async () => {
-    const value = $("user-id-full").textContent;
-    if (!value) { note("copy-note", "No Application user ID is displayed yet. Sign in first."); return; }
-    try {
-      const clipboard = navigator.clipboard as Clipboard | undefined;
-      if (typeof clipboard?.writeText !== "function") throw new Error("Clipboard unavailable");
-      await clipboard.writeText(value);
-      note("copy-note", "Application user ID copied. It is a public identifier, not a credential; never copy session tokens, authorization codes or passkey responses.");
-    } catch { note("copy-note", "This browser did not allow copying. Open the User chip above to read the exact Application user ID and copy it manually."); }
-  })(); };
-  // Local view state only. Neither control reads, writes or claims any authority; each
-  // simply chooses which already-read listing is on screen.
-  $("secondary-toggle").onclick = () => { drawerOpen = !drawerOpen; layout(); };
-  for (const [id, key] of [["tab-connections", "connections"], ["tab-links", "links"]] as const) $(id).onclick = () => { activeTab = key; layout(); };
-  $("project-choice").onchange = () => { generation++; hideReview(); busy(false); badge("handoff-badge", "Ready to review", "info"); text("handoff-note", "Project selection changed. Review this exact selection again. A request already submitted may have completed; refresh status if uncertain."); };
-  $("review").onclick = () => { void attempt(async epoch => {
-    const link = selectableLinks.get(($("project-choice") as HTMLSelectElement).value); if (!link || !link.active || !flow.handoff) throw new Error("Active project required");
-    const result = object(await read("connect:review", { handoffId: flow.handoff, linkId: link.linkId, generation: link.generation })); if (epoch !== generation) return;
+  // Step 4 reviews itself: the exact server-derived binding is read as soon as a pending
+  // handoff has a selectable link, and again whenever the selection changes, so no human has
+  // to find a separate Review button before they can see what they are authorizing.
+  // Authorize is offered only for a tuple connect:review actually returned for this exact
+  // (linkId, generation), with the server's own digest; a failed, superseded, mismatched or
+  // no-longer-pending review withdraws it instead of leaving it standing.
+  async function autoReview(epoch: number): Promise<void> {
+    const link = chosenLink();
+    if (!link || !link.active || !flow.handoff) return;
+    const token = ++reviewToken;
+    reviewFailure = false; note("review-error", ""); show("review", false); handoffActions();
+    const withheld = (message: string) => {
+      hideReview(); reviewFailure = true; note("review-error", message); show("review", true); handoffActions();
+      badge("handoff-badge", "Review unavailable — Authorize withheld", "warn");
+      text("handoff-note", "No exact connection is displayed, so there is nothing to authorize yet.");
+      handoffChrome("pending");
+    };
+    let result: RecordValue;
+    try { result = object(await read("connect:review", { handoffId: flow.handoff, linkId: link.linkId, generation: link.generation })); }
+    catch { if (epoch !== generation || token !== reviewToken) return; withheld(reviewFailedNote); return; }
+    if (epoch !== generation || token !== reviewToken) return;
     const state = String(result.state);
-    text("handoff-note", handoffNote(state));
     // connect:review is an authoritative read of this handoff, so a state it reports is
     // recorded here too: otherwise a later link-page read keeps describing a handoff that
     // is no longer pending as still awaiting this human's decision.
-    if (state !== "pending") handoffState = state;
-    if (result.state !== "pending" || typeof result.digest !== "string") { reviewed = undefined; show("complete", false); const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone); refreshGuidance(); return; }
-    reviewed = { linkId: link.linkId, generation: link.generation, digest: result.digest }; const tuple = object(result.review);
+    if (state !== "pending") {
+      handoffState = state; handoffStep = state === "authorized_awaiting_host" || state === "connected" ? "settled" : "unavailable";
+      hideReview(); showPicker(false); show("cancel", false); show("cancel-zone", false);
+      text("handoff-note", stateMessage(state));
+      const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone);
+      handoffChrome(state); refreshGuidance(); return;
+    }
+    if (typeof result.digest !== "string") { withheld(reviewFailedNote); return; }
+    const tuple = object(result.review);
+    // The server derives the tuple from the selectors it was given, so a tuple naming a
+    // different link or generation than this selection can never be authorized here.
+    if (String(tuple.linkId) !== link.linkId || tuple.generation !== link.generation) { withheld(reviewMismatchNote); return; }
+    reviewed = { linkId: link.linkId, generation: link.generation, digest: result.digest };
+    reviewedTuple = tuple;
     const offer = result.offer === null || result.offer === undefined ? undefined : object(result.offer);
     const excluded = Array.isArray(offer?.excluded) ? (offer.excluded as unknown[]).map(String) : [];
     const disclosure: Field[] = [["What Connect offers", CONNECT_OFFER_SUMMARY]];
@@ -633,43 +606,197 @@ export async function startConnect(): Promise<void> {
       ...disclosure,
     ]);
     scopeRows("binding-scopes", tuple.scopes);
-    text("binding", display({ ...tuple, digest: result.digest })); show("binding-summary", true); show("binding-scopes", true); show("binding-boundary", true); show("binding-details", true); ($("binding-details") as HTMLDetailsElement).open = false; show("complete", true);
-    badge("handoff-badge", "Exact binding reviewed — ready to authorize", "warn");
+    text("binding", display({ ...tuple, digest: result.digest }));
+    show("binding-summary", true); show("binding-scopes", true); show("binding-details", true); ($("binding-details") as HTMLDetailsElement).open = false; show("complete", true);
+    badge("handoff-badge", "Exact connection reviewed", "warn");
     text("handoff-note", reviewedHandoffNote);
+    handoffChrome("pending"); refreshGuidance();
+  }
+  // Reports whether this page was actually read and rendered. The failure is still
+  // absorbed into sectionFailure here, so section independence is unchanged; the verdict
+  // only lets a caller avoid describing a listing it did not read. A superseded epoch
+  // reports false as well: nothing was rendered for this turn.
+  async function loadPage(key: Section, cursor: string | null, epoch: number): Promise<boolean> {
+    try {
+      const result = object(await read(key === "links" ? "connect:linkPage" : "connect:connectionPage", cursor === null ? {} : { cursor }));
+      if (epoch !== generation) return false;
+      if (cursor === null) { resetSection(key); if (key === "links") { hideReview(); reviewFailure = false; } }
+      appendRows(key, result[key], result.complete, result.nextCursor);
+    } catch { if (epoch === generation) sectionFailure(key); return false; }
+    // A link page that newly makes a project selectable is exactly when the open step 4 can
+    // review itself. Inside refresh this is deliberately skipped: the authoritative handoff
+    // read a few lines later owns that one review.
+    if (key === "links" && !guidanceHeld && !$("handoff").hidden && handoffState === "pending" && reviewed === undefined && selectableLinks.size > 0) await autoReview(epoch);
+    return true;
+  }
+  // Disconnecting the connection bound to the handoff open in this tab leaves
+  // connect:status refusing that revoked row. Reading it again here is what stops the
+  // handoff card from keeping an earlier "Connected" claim, and a refusal is reported as an
+  // inactive handoff rather than failing the whole refresh or the confirmed disconnect.
+  // Returns the authoritative state, or undefined when the read was refused or superseded.
+  async function readHandoff(epoch: number): Promise<string | undefined> {
+    if (!flow.handoff) { handoffStep = "absent"; handoffState = undefined; return undefined; }
+    let status: RecordValue;
+    try { status = object(await read("connect:status", { handoffId: flow.handoff })); }
+    catch {
+      if (epoch !== generation) return undefined;
+      handoffStep = "unavailable"; handoffState = undefined;
+      show("handoff", true); hideReview(); showPicker(false); show("cancel", false); show("cancel-zone", false);
+      reviewFailure = false; note("review-error", ""); show("review", false);
+      badge("handoff-badge", "Unavailable", "danger");
+      text("handoff-note", handoffUnavailableNote); handoffChrome(undefined); refreshGuidance(); return undefined;
+    }
+    if (epoch !== generation) return undefined;
+    const state = String(status.state);
+    handoffState = state;
+    handoffStep = state === "pending" ? "actionable" : state === "authorized_awaiting_host" || state === "connected" ? "settled" : "unavailable";
+    show("handoff", true);
+    // An unrelated disconnect elsewhere on the page re-reads this handoff, so a binding this
+    // human already reviewed keeps its note, its badge and its Authorize button: only a state
+    // change retracts them. Rewriting a reviewed pending handoff back to the pre-review
+    // prompt would ask for a decision that was already taken, and re-reviewing it would
+    // replace a digest the human has already compared.
+    if (state !== "pending" || (reviewed === undefined && !reviewFailure)) {
+      text("handoff-note", handoffNote(state));
+      const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone);
+    }
+    if (state !== "pending") { hideReview(); reviewFailure = false; note("review-error", ""); show("review", false); }
+    showPicker(state === "pending" && selectableLinks.size >= 2);
+    show("cancel", state === "pending"); show("cancel-zone", state === "pending");
+    handoffChrome(state);
+    refreshGuidance();
+    if (state === "pending" && reviewed === undefined && !reviewFailure && selectableLinks.size > 0) await autoReview(epoch);
+    return state;
+  }
+  async function refresh(epoch: number, force = false) {
+    // identity supplies only the user ID and the fact that these sections exist; each
+    // listing then reads its own first page, so both start with a real cursor and
+    // either section can fail without hiding the other or Disconnect.
+    await attach(force); const current = await read("connect:identity") as Identity;
+    if (epoch !== generation) return;
+    signedInUserId = cleanText(current.userId);
+    text("user-id", truncateId(signedInUserId)); text("user-id-full", signedInUserId); note("copy-note", "");
+    show("signin", false); show("identity", true); show("secondary", true);
+    // Signing in is not a transient event worth a banner: the account pill above states it,
+    // and from here every state belongs to a focus card or to the idle step line.
+    announce("");
+    // Both selectors are resolved by their own authoritative read before any guidance is
+    // written, so the idle step line and each card describe what the server actually
+    // reported instead of only what the URL supplied. Guidance is held until then.
+    guidanceHeld = true;
+    try {
+      await loadPage("links", null, epoch);
+      await loadPage("connections", null, epoch);
+      if (epoch !== generation) return;
+      // Onboarding has no link to read yet, so the idle view opens on the listing that
+      // carries that instruction. A tab the human chose themselves is never overridden.
+      if (!tabChosen && availability() === "none") activeTab = "links";
+      requestStep = "absent";
+      if (flow.request) {
+        const request = await read("mcpConsent:getAuthRequest", { requestId: flow.request }); if (epoch !== generation) return;
+        show("oauth", true); show("return-client", false); show("oauth-next", false); oauthRequest = undefined; clientLabel = "";
+        if (!request) { requestStep = "unavailable"; text("oauth-details", "This agent request is unavailable or expired. Start again from the host."); oauthHero("This agent login request is unavailable"); note("oauth-note", "This agent authorization request is unavailable or expired, so nothing here can be allowed or denied. Run a fresh host login (codex mcp login or claude mcp login) to produce a new request."); badge("oauth-badge", "Unavailable or expired", "danger"); kvGrid("oauth-summary", []); scopeRows("oauth-scopes", []); show("oauth-approve", false); show("oauth-deny", false); }
+        else { const details = object(request); oauthRequest = details; clientLabel = typeof details.clientName === "string" ? details.clientName : ""; oauthSummary(details, String(details.status)); ($("oauth-exact") as HTMLDetailsElement).open = false; text("oauth-details", display(details)); show("oauth-approve", details.status === "pending"); show("oauth-deny", details.status === "pending");
+          if (details.status === "pending") { requestStep = "actionable"; oauthHero(clientLabel ? `Allow ${clientLabel}?` : "Allow agent login?"); note("oauth-note", oauthPendingNote()); badge("oauth-badge", "", "info"); }
+          else { requestStep = "settled"; requestStatus = String(details.status); const reported = cleanText(requestStatus); oauthHero(`This agent login request is already ${reported}`); note("oauth-note", `This request is already ${reported}, so there is nothing to allow or deny here. OAuth approval alone binds no project: if your host is waiting, start an interactive host chat session and ask "Finish connecting Coord." to reach step 4.`); badge("oauth-badge", `Already ${reported}`, "muted"); }
+        }
+        oauthChrome();
+      }
+      if (flow.handoff) { await readHandoff(epoch); if (epoch !== generation) return; }
+      else { handoffStep = "absent"; handoffState = undefined; }
+    } finally { guidanceHeld = false; }
+    refreshGuidance();
+  }
+  $("signin-form").onsubmit = event => { event.preventDefault(); void attempt(async epoch => {
+    const username = $("username") as HTMLInputElement;
+    if (!ceremony || ceremony.username !== username.value) {
+      const start = object(await publicMutation("authSignin:startSignInWithUsernamePasskey", { username: username.value })); if (epoch !== generation) return;
+      if (start.success !== true || !["register", "authenticate"].includes(String(start.step))) throw new Error("Sign in unavailable");
+      ceremony = { username: username.value, step: start.step as "register" | "authenticate", options: start.options };
+      text("login", ceremony.step === "register" ? "Create account with passkey" : "Sign in with passkey");
+      // The confirmation belongs inside the card holding the decision, not in a banner above it.
+      text("signin-note", ceremony.step === "register" ? "This username is new. Confirm it is correct, then choose Create account with passkey. The new account will have no project authority." : "This username has an account. Choose Sign in with passkey to open your authenticator."); return;
+    }
+    const selected = ceremony; ceremony = undefined; controller = new AbortController(); show("abort", true); $("abort").removeAttribute("disabled");
+    try {
+      const credential = selected.step === "register" ? await navigator.credentials.create({ publicKey: creationOptions(selected.options), signal: controller.signal }) : await navigator.credentials.get({ publicKey: requestOptions(selected.options), signal: controller.signal });
+      if (epoch !== generation) return;
+      if (!credential) { announce("Passkey interaction cancelled. No new session or project permission was confirmed; Continue with passkey starts a fresh challenge."); return; }
+      const response = credentialResponse(credential as PublicKeyCredential, selected.step === "register");
+      const result = object(await publicMutation(selected.step === "register" ? "authSignin:finishSignUpWithUsernamePasskey" : "authSignin:finishSignInWithUsernamePasskey", { response: response as Value, ...(selected.step === "register" ? { username: selected.username } : {}) }));
+      if (result.status !== "complete") throw new Error("Verification unavailable");
+      const tokens = result.tokens as Parameters<AuthClient["setSession"]>[0];
+      if (epoch !== generation) { if ("refreshToken" in tokens) void revokeSession(tokens.refreshToken); return; }
+      sessionChange = sessionChange.catch(() => undefined).then(async () => { if (epoch !== generation) { if ("refreshToken" in tokens) await revokeSession(tokens.refreshToken); return; } await auth.setSession(tokens); if (epoch !== generation) await auth.signOut(); });
+      await sessionChange; if (epoch !== generation) return; await refresh(epoch);
+    } finally { if (epoch === generation) { controller = undefined; show("abort", false); text("login", "Continue with passkey"); } }
   }); };
+  $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); text("login", "Continue with passkey"); busy(false); announce("Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
+  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); text("signin-note", "Sign in or create an account with a passkey. No project authority is granted by login."); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
+  $("refresh").onclick = () => { void attempt(epoch => refresh(epoch, true)); };
+  // Copying is local and reads only the displayed public identifier, so it stays outside
+  // attempt and never claims a server outcome. It copies the exact full ID rather than the
+  // truncated pill. A browser or fixture with no Clipboard API is told to copy manually
+  // rather than left with a silently dead control. Both the account menu and the inline
+  // onboarding control share one implementation.
+  const copyUserId = () => { void (async () => {
+    const value = $("user-id-full").textContent;
+    if (!value) { note("copy-note", "No Application user ID is displayed yet. Sign in first."); return; }
+    try {
+      const clipboard = navigator.clipboard as Clipboard | undefined;
+      if (typeof clipboard?.writeText !== "function") throw new Error("Clipboard unavailable");
+      await clipboard.writeText(value);
+      note("copy-note", "Application user ID copied. It is a public identifier, not a credential; never copy session tokens, authorization codes or passkey responses.");
+    } catch { note("copy-note", "This browser did not allow copying. Open the account menu above to read the exact Application user ID and copy it manually."); }
+  })(); };
+  for (const id of ["copy-user-id", "copy-user-id-inline"]) $(id).onclick = copyUserId;
+  // Local view state only. Neither control reads, writes or claims any authority; each
+  // simply chooses which already-read listing is on screen.
+  $("secondary-toggle").onclick = () => { drawerOpen = !drawerOpen; layout(); };
+  for (const [id, key] of [["tab-connections", "connections"], ["tab-links", "links"]] as const) $(id).onclick = () => { activeTab = key; tabChosen = true; layout(); };
+  // Changing the selection retires the displayed binding immediately and reviews the new one
+  // automatically. The epoch bump plus the review token mean the answer for the selection
+  // left behind can never land on the selection now chosen.
+  $("project-choice").onchange = () => { generation++; hideReview(); reviewFailure = false; note("review-error", ""); show("review", false); busy(false); badge("handoff-badge", "Reading the exact connection…", "info"); text("handoff-note", "Project selection changed. This exact selection is being read again; a request already submitted may have completed, so refresh status if uncertain."); handoffChrome("pending"); void attempt(epoch => autoReview(epoch)); };
+  $("review").onclick = () => { void attempt(epoch => autoReview(epoch)); };
   // The authorized state is recorded in handoffState, exactly as a fresh connect:status
   // read would record it, so no later link-page read retracts this confirmed outcome or
   // re-renders a control this click retired. The project select and the separated cancel
-  // zone are retired with them: that is what a later authoritative read does, and the
+  // control are retired with them: that is what a later authoritative read does, and the
   // select's change handler would otherwise ask for a review this handoff no longer accepts.
-  $("complete").onclick = () => { void attempt(async epoch => { if (!reviewed || !flow.handoff) throw new Error("Exact review required"); const result = object(await mutate("connect:complete", { handoffId: flow.handoff, ...reviewed })); if (epoch !== generation) return; const state = String(result.state); reviewed = undefined; handoffState = state; handoffStep = state === "authorized_awaiting_host" || state === "connected" ? "settled" : "unavailable"; show("complete", false); showPicker(false); show("cancel", false); show("cancel-zone", false); const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone); text("status", shortState(state)); text("handoff-note", stateMessage(state)); refreshGuidance(); }); };
+  $("complete").onclick = () => { void attempt(async epoch => { if (!reviewed || !flow.handoff) throw new Error("Exact review required"); const result = object(await mutate("connect:complete", { handoffId: flow.handoff, ...reviewed })); if (epoch !== generation) return; const state = String(result.state); reviewed = undefined; reviewedTuple = undefined; handoffState = state; handoffStep = state === "authorized_awaiting_host" || state === "connected" ? "settled" : "unavailable"; show("complete", false); show("review", false); show("binding-scopes", false); show("binding-summary", false); show("binding-details", false); showPicker(false); show("cancel", false); show("cancel-zone", false); const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone); text("handoff-note", stateMessage(state)); handoffChrome(state); refreshGuidance(); }); };
   $("cancel").onclick = () => { void attempt(async epoch => { if (!flow.handoff) return; await mutate("connect:cancel", { handoffId: flow.handoff }); if (epoch === generation) await refresh(epoch); }); };
   for (const [id, approve] of [["oauth-approve", true], ["oauth-deny", false]] as const) $(id).onclick = () => { void attempt(async epoch => {
     if (!flow.request) return; const result = object(await action("mcpConsent:authorize", { requestId: flow.request, approve })); if (epoch !== generation) return;
     show("oauth-approve", false); show("oauth-deny", false);
-    text("status", approve ? "OAuth request authorized. Return to the host for code exchange, then ask it to finish-connect. Project access is not connected yet." : "Agent request denied. No project connection was authorized.");
-    // #oauth-summary still carries the server status read before this decision, and the
-    // top-of-page status line is above the card, so the local outcome is restated here.
-    // Return to requesting client is named only once that button is rendered.
+    // The decision replaces the open question in place: the hero states the outcome, the
+    // pending subtitle and the permission list retire, and one next-step box carries the
+    // exact remaining clicks. #oauth-summary still holds the server status read before this
+    // decision, so the local outcome is restated there too. Return to requesting client is
+    // named only once that button is actually rendered.
     const decision = approve ? "approved" : "denied";
-    requestStep = "settled"; requestStatus = decision; note("step-progress", stepProgress()); railState();
-    badge("oauth-badge", `${decision === "approved" ? "Approved" : "Denied"} in this browser`, approve ? "ok" : "danger");
+    requestStep = "settled"; requestStatus = decision; refreshGuidance();
+    oauthHero(approve ? "Approved — return to your requesting client" : "Denied — no project was authorized");
+    badge("oauth-badge", `${approve ? "Approved" : "Denied"} in this browser`, approve ? "ok" : "danger");
     if (oauthRequest) oauthSummary(oauthRequest, `${decision} in this browser — the requesting client has not received it yet`);
-    text("oauth-note", `This request is ${decision} in this browser. No callback destination is confirmed yet, so nothing here has handed that result back to the requesting host.`);
+    note("oauth-note", "");
+    note("oauth-next", `This request is ${decision} in this browser. No callback destination is confirmed yet, so nothing here has handed that result back to the requesting host.`);
+    oauthChrome();
     if (typeof result.redirectUrl === "string") {
       const url = new URL(result.redirectUrl); if (!["https:", "http:"].includes(url.protocol) || (url.protocol === "http:" && !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))) throw new Error("Unexpected return URL");
       returnClientUrl = url.href; show("return-client", true);
-      badge("oauth-badge", `${decision === "approved" ? "Approved" : "Denied"} — return to client`, approve ? "ok" : "danger");
+      badge("oauth-badge", `${approve ? "Approved" : "Denied"} — return to client`, approve ? "ok" : "danger");
       if (oauthRequest) oauthSummary(oauthRequest, `${decision} — click Return to requesting client below`);
-      text("oauth-note", approve ? oauthReturnApproved : oauthReturnDenied);
+      note("oauth-next", approve ? oauthReturnApproved : oauthReturnDenied);
+      oauthChrome();
     }
   }); };
   $("return-client").onclick = () => { if (returnClientUrl) location.assign(returnClientUrl); };
   $("activate-link-action").onclick = () => { void attempt(async turn => { const link = pendingActivation; if (!link) return; await mutate("oauthAuthority:activateLink", { linkId: link.linkId, generation: link.generation }); if (turn === generation) await refresh(turn); }); };
-  if (!window.isSecureContext || typeof PublicKeyCredential === "undefined") { text("status", "Passkeys require a supported secure browser. Open this exact HTTPS page in a browser that supports your authenticator; no sign-in is available here."); busy(true); return; }
+  if (!window.isSecureContext || typeof PublicKeyCredential === "undefined") { announce("Passkeys require a supported secure browser. Open this exact HTTPS page in a browser that supports your authenticator; no sign-in is available here."); busy(true); return; }
   await auth.init();
   if (auth.getSnapshot().isAuthenticated) await attempt(epoch => refresh(epoch));
-  else text("status", "Sign in or create an account with a passkey. No project authority is granted by login.");
+  else { announce(""); text("signin-note", "Sign in or create an account with a passkey. No project authority is granted by login."); }
   window.addEventListener("pagehide", () => { generation++; controller?.abort(); auth.dispose(); });
 }
-if (typeof document !== "undefined") void startConnect().catch(() => { text("status", "Connect is unavailable. Use the exact protected link from your trusted deployment and retry; no permission is confirmed."); });
+if (typeof document !== "undefined") void startConnect().catch(() => { announce("Connect is unavailable. Use the exact protected link from your trusted deployment and retry; no permission is confirmed."); });

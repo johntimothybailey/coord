@@ -694,7 +694,7 @@ test("every host Connect result names the exact application user, link readiness
   const pending = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string; url: string };
   assert.equal(pending.state, "pending"); assert.equal(pending.userId, userId); assert.equal(pending.linkStatus, "active_link_ready");
   assert(pending.next.includes(pending.url)); assert(pending.next.includes(userId));
-  assert.match(pending.next, /choose Review exact connection and choose Authorize this exact project connection/);
+  assert.match(pending.next, /in section 4 review the displayed exact connection and choose Authorize this exact project connection/);
   assert.match(pending.next, /"Finish connecting Coord again, then show its current project status\."/);
   // Every added field is derived, never random: a retried finish still returns the identical result.
   assert.deepEqual(await f.call(connect.finish, { bearer: "actual-access" }), pending);
