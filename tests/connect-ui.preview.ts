@@ -37,7 +37,7 @@ switch(request.path){case"authSignin:startSignInWithUsernamePasskey":value={succ
 const server = createServer((request, response) => {
   const path = new URL(request.url!, "http://127.0.0.1").pathname;
   response.setHeader("Cache-Control", "no-store");
-  if (path === "/connect") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end(connectHtml.replace('<script src="/connect/app.js" defer>', '<script src="/fixture.js"></script><script src="/connect/app.js" defer>').replace('<main>', '<main><p role="note" style="padding:12px;border:2px solid #a65c00">FIXTURE ONLY · fake authenticator and RPC. No account, project authority or human qualification. Fixture-only rehearsal switches: ?fixture-connections=single, ?fixture-fail=connections, ?fixture-fail=status, ?fixture-fail=links, ?fixture-links=none, and &amp;request= for the OAuth step.</p>')); }
+  if (path === "/connect") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end(connectHtml.replace('<script src="/connect/app.js" defer>', '<script src="/fixture.js"></script><script src="/connect/app.js" defer>').replace('<main>', '<main><p role="note" style="padding:12px;border:2px solid #a65c00">FIXTURE ONLY · fake authenticator and RPC. No account, project authority or human qualification. Fixture-only rehearsal switches: ?fixture-connections=single, ?fixture-fail=connections, ?fixture-fail=status, ?fixture-fail=links, ?fixture-links=none, ?request= for the OAuth focus card, ?handoff= for the binding focus card, and neither for the pending-link focus card and the tabbed management view.</p>')); }
   else if (path === "/fixture.js" || path === "/connect/app.js") { response.setHeader("Content-Type", "text/javascript"); response.end(path === "/fixture.js" ? fixture : connectJs); }
   else if (path === "/connect/style.css") { response.setHeader("Content-Type", "text/css"); response.end(connectCss); }
   else { response.statusCode = 404; response.end("Fixture route unavailable"); }
@@ -55,4 +55,12 @@ server.listen(0, "127.0.0.1", () => {
   console.log(`UI fixture only (disconnect this tab's own handoff connection): ${base}&fixture-fail=status`);
   console.log(`UI fixture only (no selectable project link for this account): ${base}&fixture-links=none`);
   console.log(`UI fixture only (Show more project links fails, withdrawing the project controls): ${base}&fixture-fail=links`);
+  // The redesigned workflow-first layout promotes exactly one focus card, so the two states
+  // that have no request and no handoff need their own entry point: a usable pending link
+  // is promoted to Activate your new project link, and once it is active the same page
+  // becomes the tabbed Connections / Project links management view.
+  console.log(`UI fixture only (pending-link focus card, then the tabbed management view after activating): http://127.0.0.1:${address.port}/connect`);
+  // Both selectors at once: step 3 renders above step 4 and both stay above the collapsed
+  // project links and existing connections drawer.
+  console.log(`UI fixture only (OAuth request and project handoff open together): ${base}&request=fixture-request`);
 });
