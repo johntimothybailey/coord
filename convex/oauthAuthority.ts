@@ -37,6 +37,19 @@ export async function currentLink(ctx: AuthorityCtx, link: Doc<"identityLinks"> 
   if (!project || project.backendId !== link.backendId) fail("UNAUTHORIZED", "Project unavailable");
   return { link, source, membership };
 }
+// Read-only classification of whether this link's own source credential is what makes
+// currentLink refuse it. It runs the same alive() and isOAuth() predicates currentLink
+// gates on rather than restating them, so it cannot drift from the gate and cannot widen
+// it: nothing here decides authority, and a caller that ignores this verdict is refused by
+// currentLink exactly as before.
+export async function linkSourceUnavailable(ctx: AuthorityCtx, link: Doc<"identityLinks">): Promise<boolean> {
+  const source = await ctx.db.get(link.sourceDocumentId);
+  if (!source) return true;
+  try {
+    alive(source, link.backendId, link.projectId);
+    return source.id !== link.sourceCredentialId || source.role !== "agent" || source.memberId !== link.memberId || isOAuth(source);
+  } catch { return true; }
+}
 export async function currentGrant(ctx: AuthorityCtx, userId: string, grantId: string) {
   // The supported API lists only the newest 200. Missing/failed lookup denies;
   // it is not evidence that the user deliberately revoked this grant.

@@ -5,7 +5,10 @@ import type { Value } from "convex/values";
 import { CONNECT_OFFERED_SCOPES, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE } from "../src/oauth-scopes.js";
 
 type RecordValue = Record<string, unknown>;
-type Link = { linkId: string; generation: number; backendId: string; projectId: string; sourceCredentialId: string; scopes: string[]; activationExpiresAt: number; expiresAt: number; active: boolean };
+// active is a historical activation record, not a statement that the link is live: inForce
+// is that live verdict and reason names which recorded fact withdrew it. revoked and expired
+// are kept apart here exactly as they already are on connection rows.
+type Link = { linkId: string; generation: number; backendId: string; projectId: string; sourceCredentialId: string; scopes: string[]; activationExpiresAt: number; expiresAt: number; active: boolean; inForce: boolean; revoked: boolean; expired: boolean; reason: string | null };
 // Every rendered row comes from a page query and carries an explicit selectability verdict.
 type PageLink = Link & { selectable: boolean };
 type Connection = { connectionId: string; projectId: string; absoluteExpiresAt: number; revoked: boolean; expired: boolean };
@@ -91,6 +94,30 @@ export function briefExpiry(value: unknown, now = Date.now()): string {
   if (minutes >= 60) return `in about ${Math.round(minutes / 60)}h (browser clock)`;
   return `in about ${minutes}m (browser clock)`;
 }
+// A link that cannot be selected has exactly one recorded reason, and each reason gets its
+// own badge and its own single-sentence explanation, exactly as connection records already
+// do. One shared "Unavailable / superseded" line is what let an expired generation, one a
+// newer install revoked, and one whose source credential died all read the same. A reason
+// this page does not recognize keeps that original catch-all badge and wording rather than
+// being guessed at or echoed into a sentence.
+const linkUnselectable: Record<string, [string, Tone]> = {
+  revoked: ["Revoked generation", "muted"],
+  expired: ["Link access expired", "warn"],
+  activation_expired: ["Activation deadline passed", "warn"],
+  source_unavailable: ["Agent access source unavailable", "danger"],
+};
+const withheldOwner = "Ask the deployment owner to install and activate a new generation of this project link for your Application user ID.";
+const linkWithheld: Record<string, string> = {
+  revoked: `Revoked: a newer generation's install replaced it, or it was revoked deliberately, and a revoked generation can never be selected again; no project permission is implied. Its record is retained and was not deleted. ${withheldOwner}`,
+  expired: `This generation's link access deadline has passed, so its authority has ended and it can never be selected or activated again; no project permission is implied. ${withheldOwner}`,
+  activation_expired: `This generation was never activated and its activation deadline has passed, so it can no longer be activated; no project permission is implied. ${withheldOwner}`,
+  source_unavailable: "The agent access source credential this generation depends on is no longer available: it was revoked, lapsed, expired, or no longer matches this link; no project permission is implied. The deployment owner must restore that source credential, then install and activate a new generation of this project link.",
+};
+// Own-property lookups only: a reason naming an inherited Object member selects the
+// catch-all like any other unrecognized value rather than reaching a prototype property.
+const describedReason = <T,>(table: Record<string, T>, reason: unknown, fallback: T): T => Object.hasOwn(table, String(reason)) ? table[String(reason)]! : fallback;
+const unselectableBadge = (reason: unknown): [string, Tone] => describedReason(linkUnselectable, reason, ["Unavailable / superseded", "muted"]);
+const unselectableNote = (reason: unknown) => describedReason(linkWithheld, reason, "Listed for completeness. Activation and project selection are withheld because its current authority is not confirmed here; no project permission is implied. Ask the deployment owner to inspect this exact generation.");
 // The crisp next step for a settled handoff. The hero headline above it already names the
 // outcome, so none of these repeats it: each is the one thing left to do.
 function stateMessage(state: string): string {
@@ -507,11 +534,17 @@ export async function startConnect(): Promise<void> {
   function renderLink(link: PageLink, usable: boolean) {
     counts.links++;
     const activate = usable && !link.active;
-    const [label, tone]: [string, Tone] = !usable ? ["Unavailable / superseded", "muted"] : link.active ? ["Active", "ok"] : ["Pending activation", "warn"];
+    // The badge and the explanation both come from the server's recorded reason, so an
+    // unusable generation says which fact withdrew it rather than sharing one line with
+    // every other unusable generation.
+    const [label, tone]: [string, Tone] = !usable ? unselectableBadge(link.reason) : link.active ? ["Active", "ok"] : ["Pending activation", "warn"];
     recordCard($("links"), {
       title: `${link.projectId} · generation ${link.generation}`, badge: label, tone, dim: !usable,
-      meta: [`Backend ${link.backendId}`, `Agent access source ${link.sourceCredentialId}`, link.active ? "Activation: already activated" : `Activate by ${expiryDescription(link.activationExpiresAt)}`, `Link access ends ${expiryDescription(link.expiresAt)}`],
-      explanation: usable ? link.active ? "Active and selectable for an exact project connection; this listing alone is not proof of current authority." : "Pending activation: compare this exact generation with the owner receipt in your own protected terminal, then activate it." : "Listed for completeness. Activation and project selection are withheld because its current authority is not confirmed here; no project permission is implied. Ask the deployment owner to inspect this exact generation.",
+      // active only records that this generation was activated once. In force now is the
+      // live verdict, so a revoked or expired row whose exact selector still reads
+      // "active": true cannot be read here as current authority.
+      meta: [`Backend ${link.backendId}`, `Agent access source ${link.sourceCredentialId}`, `In force now: ${link.inForce ? "yes" : "no"}`, link.active ? `Activation record: activated${link.inForce ? "" : " — a record, not current authority"}` : `Activate by ${expiryDescription(link.activationExpiresAt)}`, `Link access ends ${expiryDescription(link.expiresAt)}`],
+      explanation: usable ? link.active ? "Active and selectable for an exact project connection; this listing alone is not proof of current authority." : "Pending activation: compare this exact generation with the owner receipt in your own protected terminal, then activate it." : unselectableNote(link.reason),
       details: link, scopes: link.scopes,
       action: activate ? { label: "Activate this project link", run: () => { void attempt(async turn => { await mutate("oauthAuthority:activateLink", { linkId: link.linkId, generation: link.generation }); if (turn === generation) await refresh(turn); }); } } : undefined,
     });

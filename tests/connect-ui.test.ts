@@ -33,8 +33,10 @@ const content = (element: Element): string => [element.textContent, ...element.c
 const descend = (element: Element): Element[] => [element, ...element.children.flatMap(descend)];
 const control = (element: Element, label: string) => descend(element).find(child => child.tag === "button" && child.textContent === label);
 const cards = (element: Element) => element.children.filter(child => child.className.startsWith("record-card"));
-const selector = (card: Element, key: "connectionId" | "linkId") => String((JSON.parse(descend(card).find(child => child.tag === "pre")!.textContent) as Record<string, unknown>)[key]);
+const exact = (card: Element) => descend(card).find(child => child.tag === "pre")!.textContent;
+const selector = (card: Element, key: "connectionId" | "linkId") => String((JSON.parse(exact(card)) as Record<string, unknown>)[key]);
 const badgeOf = (card: Element) => descend(card).filter(child => child.className.startsWith("badge")).map(child => child.textContent);
+const noteOf = (card: Element) => descend(card).find(child => child.className === "record-note")!;
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
@@ -441,6 +443,71 @@ test("paged listings offer Show more only with a live cursor, append the next pa
     assert.match(content(listed[1]!), /no project permission is implied/);
     assert.deepEqual(f.get("project-choice").children.map(option => option.value), ["active-link"]);
     assert.equal(control(f.get("links"), "Show more project links"), undefined);
+  } finally { f.restore(); }
+});
+
+// Every unselectable link used to read one shared "Unavailable / superseded" badge and one
+// shared sentence, so an expired generation, one a newer install revoked and one whose source
+// credential died were indistinguishable, while the exact selector still reported
+// "active": true on all of them.
+test("an unselectable link names its exact recorded reason and keeps the activation record apart from the live verdict", async () => {
+  const base = { backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: true, inForce: false, revoked: false, expired: false, selectable: false };
+  const rows = [
+    { ...base, linkId: "revoked-link", generation: 4, revoked: true, reason: "revoked" },
+    { ...base, linkId: "expired-link", generation: 3, expiresAt: Date.now() - 1_000, expired: true, reason: "expired" },
+    { ...base, linkId: "unactivated-link", generation: 2, active: false, activationExpiresAt: Date.now() - 1_000, reason: "activation_expired" },
+    { ...base, linkId: "sourceless-link", generation: 1, reason: "source_unavailable" },
+  ];
+  const f = await browser("", { listing: { links: [rows] } });
+  try {
+    f.get("username").value = "reasons"; await f.submit(); await f.submit();
+    const listed = cards(f.get("links"));
+    assert.deepEqual(listed.map(card => selector(card, "linkId")), rows.map(row => row.linkId));
+    // No reason offers an action, a project selector or an Activate focus card; only the
+    // badge and the explanation differ.
+    for (const card of listed) assert.equal(control(card, "Activate this project link"), undefined);
+    assert.deepEqual(f.get("project-choice").children.map(option => option.value), []);
+    assert.equal(f.get("activate-link").hidden, true);
+    assert.deepEqual(listed.map(card => badgeOf(card)[0]), ["Revoked generation", "Link access expired", "Activation deadline passed", "Agent access source unavailable"]);
+    assert.match(noteOf(listed[0]!).textContent, /^Revoked: a newer generation's install replaced it, or it was revoked deliberately/);
+    assert.match(noteOf(listed[1]!).textContent, /link access deadline has passed, so its authority has ended and it can never be selected or activated again/);
+    assert.match(noteOf(listed[2]!).textContent, /never activated and its activation deadline has passed, so it can no longer be activated/);
+    assert.match(noteOf(listed[3]!).textContent, /agent access source credential this generation depends on is no longer available/);
+    assert.match(noteOf(listed[3]!).textContent, /must restore that source credential/);
+    for (const card of listed) {
+      assert.match(noteOf(card).textContent, /no project permission is implied/);
+      assert.doesNotMatch(badgeOf(card)[0]!, /Unavailable \/ superseded/);
+      assert.doesNotMatch(noteOf(card).textContent, /its current authority is not confirmed here/);
+    }
+    // The browser-clock qualifier still carries every rendered deadline.
+    for (const card of listed) assert.match(content(card), /\(browser-clock estimate\)/);
+    // active is a stored activation record; In force now is the live verdict, on the card
+    // and in the exact selector alike, so "active": true cannot read as live authority.
+    for (const card of listed) assert.match(content(card), /In force now: no/);
+    assert.match(content(listed[0]!), /Activation record: activated — a record, not current authority/);
+    assert.match(content(listed[2]!), /Activate by /);
+    for (const card of listed) assert.equal((JSON.parse(exact(card)) as { inForce: boolean }).inForce, false);
+    assert.equal((JSON.parse(exact(listed[0]!)) as { active: boolean }).active, true);
+  } finally { f.restore(); }
+});
+
+test("a link reason this page does not recognize keeps the original catch-all wording and is never quoted into a sentence", async () => {
+  const hostile = { linkId: "odd-link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: true, inForce: false, revoked: false, expired: false, selectable: false, reason: "mystery\u0000reason\u200bzz" };
+  const f = await browser("", { listing: { links: [[hostile]] } });
+  try {
+    f.get("username").value = "unknown-reason"; await f.submit(); await f.submit();
+    const card = cards(f.get("links"))[0]!;
+    assert.deepEqual(badgeOf(card)[0], "Unavailable / superseded");
+    assert.match(noteOf(card).textContent, /its current authority is not confirmed here/);
+    assert.match(noteOf(card).textContent, /Ask the deployment owner to inspect this exact generation/);
+    // An unrecognized reason selects fixed local wording rather than being interpolated, so
+    // no server string reaches the badge or the explanation at all.
+    assert.equal(`${badgeOf(card).join(" ")} ${noteOf(card).textContent}`.includes("mystery"), false);
+    // Those two render sentences, so neither carries a control or format character; display
+    // keeps real newlines below because it renders a record.
+    assert.doesNotMatch(`${badgeOf(card).join(" ")} ${noteOf(card).textContent}`, /[\p{Cc}\p{Cf}]/u);
+    // The exact record still reports it verbatim, with control and format characters escaped.
+    assert(exact(card).includes('"reason": "mystery\\u0000reason\\u200bzz"'), "the exact record escapes the raw reason");
   } finally { f.restore(); }
 });
 
