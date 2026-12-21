@@ -254,7 +254,12 @@ function hostNext(step: HostStep, userId: Doc<"users">["_id"], readiness: LinkRe
   const again = `Ask ${CONNECT_START_PROMPT} here again to start a new attempt on this same host login and receive a new browser link. Nothing else was disconnected.`;
   if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
   if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
-  if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, refresh or re-list this host's tools, or restart its connection.`;
+  // The same per-grant caution coord_finish_connect gives: naming a reconnect beside a
+  // restart here sent the human down the one path that discards the binding they just made.
+  // A bound grant is exactly the case a fresh login would throw away, which is why the
+  // restartable endings below still offer another attempt on this same login: ending one
+  // attempt discards nothing, while re-authenticating to refresh a bound grant does.
+  if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, restart this host's session. Do not re-authenticate or re-run its login to refresh them: Connect state is per grant, so a new login mints a new grant that does not carry this connection and must be authorized in the browser again.`;
   if (step.state === "cancelled") return step.restartable
     ? `${account} ${link} This Connect attempt was cancelled, which ended that attempt only; its old browser link is dead for good. ${again}`
     : `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;

@@ -125,7 +125,20 @@ test("unconsented access exposes only onboarding tools; exact browser consent an
   assert.equal(completed.state, "authorized_awaiting_host");
   const finish = await (await rpc(f, "tools/call", { name: "coord_finish_connect", arguments: {} })).json() as { result: { content: Array<{ text: string }> } };
   assert.match(JSON.stringify(finish), /connected/);
-  assert.match(JSON.stringify(finish), /re-list/);
+  // Restart is the named way to discover project tools, and re-authenticating is named as the
+  // thing that discards this binding: /mcp reconnect on Claude Code ran a full OAuth
+  // authorization, minted a new grant and threw away the connection just completed.
+  assert.match(JSON.stringify(finish), /Restart this host's session to discover project tools/);
+  assert.match(JSON.stringify(finish), /Do not re-authenticate or re-run the host's login to refresh them/);
+  assert.match(JSON.stringify(finish), /Connect state is per grant, so a new login mints a new grant that does not carry this connection/);
+  assert.match(JSON.stringify(finish), /must be authorized in the browser again/);
+  assert.match(JSON.stringify(finish), /Automatic same-conversation refresh is host-dependent and unqualified/);
+  // No wording survives that names refreshing, re-listing or reconnecting as the remedy.
+  assert.doesNotMatch(JSON.stringify(finish), /re-list/);
+  assert.doesNotMatch(JSON.stringify(finish), /reconnect or restart/);
+  // The caution is conditional on a fresh login, never a claim about every host's reconnect:
+  // only Claude Code was exercised, so Codex is not characterised here.
+  assert.match(JSON.stringify(finish), /treat a host reconnect control the same way if it performs a fresh login/);
   const relisted = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string }> } };
   assert(relisted.result.tools.some(tool => tool.name === "coord_status"));
   const status = await f.call(connect.status, { handoffId: pending.handoffId }) as { state: string }; assert.equal(status.state, "connected");
@@ -832,7 +845,9 @@ test("authorized, connected and terminal host states each carry their own exact 
   const connected = await consented.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
   assert.equal(connected.state, "connected"); assert(connected.next.includes(consented.userId));
   assert.match(connected.next, /bound and a real project status read succeeded/);
-  assert.match(connected.next, /refresh or re-list this host's tools/);
+  assert.match(connected.next, /restart this host's session/);
+  assert.match(connected.next, /Do not re-authenticate or re-run its login to refresh them/);
+  assert.doesNotMatch(connected.next, /re-list/);
   const untouched = await setup();
   const nothing = await untouched.f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
   assert.equal(nothing.state, "not_started"); assert.equal(nothing.userId, untouched.userId);
