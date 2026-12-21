@@ -136,7 +136,7 @@ Expect **Project authorized — awaiting your host**, and an inline instruction 
 | Cancel a pending attempt, then retry its old link | Cancelled terminal state; no new consent on that selector. |
 | Cancel a pending attempt, then ask the host to finish connecting again | A new pending attempt with a different handoff ID and browser link, after a fresh exact-project consent. The cancelled one stays cancelled. |
 | Open an expired attempt | Expired/unavailable; ask the host to finish connecting again for a new attempt. Never change clocks to fake qualification. |
-| Cancel and restart eleven times on one grant | The eleventh restart is refused: the attempt allowance is spent and `next` names a fresh host login. |
+| Cancel and restart until the allowance is spent | The tenth restart is refused: one grant allows ten attempts in total, so the first attempt plus nine restarts exhausts it and `next` then names a fresh host login. |
 | Lose a reply after authorize/complete/link | **Outcome uncertain**; refresh/read status for that exact ID before retrying. No rollback claim. |
 | Choose **Disconnect this exact connection**, then ask for project status in chat | Selected connection is revoked; the next protected operation is refused. |
 | Disconnect the connection bound to the handoff open in that same browser tab | Section 4 stops claiming a state for it and says that handoff's connection is no longer active; it never keeps reading **Connected**. The confirmed disconnect and the other listings are unaffected. |

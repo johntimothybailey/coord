@@ -46,9 +46,11 @@ function latestAttempt(ctx: QueryCtx | MutationCtx, grantId: string) {
 // Exactly two endings belong to the attempt itself: the human cancelled it, or its own
 // ten-minute window passed. Those may be followed by a new attempt on the same live grant,
 // which re-runs browser sign-in and exact-project consent in full and inherits nothing from
-// the row it follows. Every other ending stays terminal and still needs a fresh host login:
-// the grant's own 24-hour cap, a grant already bound or whose connection was withdrawn, an
-// attempt authorized in the browser and still awaiting its host, and the attempt cap.
+// the row it follows. No other ending is restartable, but not every one of them names a fresh
+// host login: an attempt authorized in the browser is not restartable because it still has to
+// bind, and its guidance asks the host again rather than naming any login. The endings that do
+// name a fresh host login are the grant's own 24-hour cap, a grant already bound or whose
+// connection was withdrawn, and the attempt cap.
 function restartable(handoff: Doc<"connectHandoffs">, grantCreatedAt: number) {
   const state = stateOf(handoff);
   if (state !== "cancelled" && state !== "expired") return false;
