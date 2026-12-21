@@ -3,7 +3,7 @@ import { components } from "./_generated/api.js";
 import { internalMutation, internalQuery, mutation, query } from "./server.js";
 import type { Doc, MutationCtx, QueryCtx } from "./server.js";
 import { authenticate, authorizeActor, bounded, canonical, digest, fail, integer } from "./auth.js";
-import { bindOAuth, consentForSession, currentConnection, currentGrant, currentLink, oauthResource, sessionUser, installIdentityLink, installLinkArgs, validateLineage } from "./oauthAuthority.js";
+import { bindOAuth, consentForSession, currentConnection, currentGrant, currentLink, linkSourceUnavailable, oauthResource, sessionUser, installIdentityLink, installLinkArgs, validateLineage } from "./oauthAuthority.js";
 import type { AuthorityCtx } from "./oauthAuthority.js";
 import { CONNECTION_CAP_MS } from "./oauthPolicy.js";
 import { CONNECT_BASELINE_SCOPE, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE, connectConsentSelection, connectExcludedScopes, connectOfferedSubset } from "../src/oauth-scopes.js";
@@ -120,12 +120,38 @@ function ownLinkRows(ctx: QueryCtx | MutationCtx, userId: Doc<"users">["_id"]) {
 function ownConnectionRows(ctx: QueryCtx | MutationCtx, userId: Doc<"users">["_id"]) {
   return ctx.db.query("mcpConnections").withIndex("by_user", q => q.eq("userId", userId)).order("desc").take(101);
 }
-async function selectableLink(ctx: QueryCtx | MutationCtx, link: Doc<"identityLinks">) {
-  try { await currentLink(ctx, link, false); } catch { return false; /* stale links confer no selectable authority */ }
-  return !(!link.active && link.activationExpiresAt <= Date.now());
+// The one reason vocabulary for why a recorded link cannot be selected, shared by host
+// guidance, the browser listing and the owner readback so no surface can describe a
+// generation the others cannot. Every member is derived from the same currentLink check the
+// gate already performs: this only names which of that check's conditions refused, decides
+// nothing and widens nothing. currentLink remains the only authority gate.
+//
+// revoked covers both a deliberate revocation and the sweep a newer generation's install
+// performs in oauthAuthority.installIdentityLink, because both leave the same recorded fact
+// and both need the same remedy; the wording names both causes rather than asserting one.
+export type LinkReason = "revoked" | "expired" | "activation_expired" | "source_unavailable" | "authority_unavailable";
+export type LinkState = { selectable: true; reason: null } | { selectable: false; reason: LinkReason };
+async function linkState(ctx: QueryCtx | MutationCtx, link: Doc<"identityLinks">): Promise<LinkState> {
+  let eligible = true;
+  try { await currentLink(ctx, link, false); } catch { eligible = false; /* stale links confer no selectable authority */ }
+  const activationMissed = !link.active && link.activationExpiresAt <= Date.now();
+  if (eligible && !activationMissed) return { selectable: true, reason: null };
+  // The source credential is only consulted once the cheaper recorded facts have been
+  // ruled out, so a selectable row costs exactly the reads it did before.
+  const reason: LinkReason = link.revokedAt !== undefined ? "revoked"
+    : !Number.isFinite(link.expiresAt) || link.expiresAt <= Date.now() ? "expired"
+    : activationMissed ? "activation_expired"
+    : await linkSourceUnavailable(ctx, link) ? "source_unavailable"
+    : "authority_unavailable";
+  return { selectable: false, reason };
 }
-function linkRow(link: Doc<"identityLinks">) {
-  return { linkId: link._id, generation: link.generation, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: link.sourceCredentialId, scopes: link.scopes, activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt, active: link.active };
+// active records only that this generation was activated at some point; it is not a claim
+// that the link is live now, and reading it as one is what made a revoked, expired row look
+// current in the exact selector JSON. inForce is that live verdict, revoked and expired are
+// the separate recorded facts connection rows already keep, and reason names which of them
+// withdrew selectability. No field here is consulted as authority.
+function linkRow(link: Doc<"identityLinks">, state: LinkState) {
+  return { linkId: link._id, generation: link.generation, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: link.sourceCredentialId, scopes: link.scopes, activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt, active: link.active, inForce: state.selectable && link.active, revoked: link.revokedAt !== undefined, expired: link.expiresAt <= Date.now(), reason: state.reason };
 }
 function connectionRow(connection: Doc<"mcpConnections">) {
   return { connectionId: connection._id, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, revoked: connection.revokedAt !== undefined, expired: connection.absoluteExpiresAt <= Date.now() };
@@ -143,17 +169,44 @@ function connectionRow(connection: Doc<"mcpConnections">) {
 // reported as unread rather than as an absence. Asserting "no link" there would send
 // exactly the multi-account user this guidance exists for to a second account for a link
 // they already have.
-export type LinkStatus = "active_link_ready" | "pending_link_needs_activation" | "no_selectable_link" | "no_selectable_link_in_recent_history";
-async function linkReadiness(ctx: QueryCtx | MutationCtx, userId: Doc<"users">["_id"]): Promise<LinkStatus> {
+//
+// A link that exists for this exact user but cannot be selected is a lifecycle fact, not an
+// absence: reporting it as "no selectable link" told an owner-installed user their link was
+// missing or installed under another username, when neither was true. Each such state now
+// carries its own verdict, so no_selectable_link keeps its original meaning of a read
+// absence - the genuine no-link and different-account case - and keeps its original text.
+export type LinkStatus = "active_link_ready" | "pending_link_needs_activation" | "link_revoked" | "link_expired" | "link_activation_expired" | "link_source_unavailable" | "link_authority_unavailable" | "no_selectable_link" | "no_selectable_link_in_recent_history";
+const REASON_STATUS: Record<LinkReason, LinkStatus> = { revoked: "link_revoked", expired: "link_expired", activation_expired: "link_activation_expired", source_unavailable: "link_source_unavailable", authority_unavailable: "link_authority_unavailable" };
+// The recorded deadline is reported only for the states a deadline actually explains, and
+// only as an exact UTC timestamp read from the server's own row. An unrepresentable value
+// yields null rather than an invented date, so guidance never names a deadline it lacks.
+function isoDeadline(value: number): string | null {
+  return Number.isFinite(value) && Number.isFinite(new Date(value).getTime()) ? new Date(value).toISOString() : null;
+}
+export type LinkReadiness = { linkStatus: LinkStatus; deadline: string | null };
+async function linkReadiness(ctx: QueryCtx | MutationCtx, userId: Doc<"users">["_id"]): Promise<LinkReadiness> {
   const rows = await ownLinkRows(ctx, userId);
   let pending = false;
+  let newest: { link: Doc<"identityLinks">; reason: LinkReason } | undefined;
   for (const link of rows.slice(0, 100)) {
-    if (!await selectableLink(ctx, link)) continue;
-    if (link.active) return "active_link_ready";
-    pending = true;
+    const state = await linkState(ctx, link);
+    if (state.selectable) {
+      if (link.active) return { linkStatus: "active_link_ready", deadline: null };
+      pending = true;
+      continue;
+    }
+    // The reported reason is the newest generation's, chosen by generation with the stable
+    // link id breaking a tie, so it never depends on index or insertion order and a retried
+    // call over unchanged rows returns an identical verdict.
+    if (!newest || link.generation > newest.link.generation || (link.generation === newest.link.generation && link.id < newest.link.id)) newest = { link, reason: state.reason };
   }
-  if (pending) return "pending_link_needs_activation";
-  return rows.length > 100 ? "no_selectable_link_in_recent_history" : "no_selectable_link";
+  if (pending) return { linkStatus: "pending_link_needs_activation", deadline: null };
+  // An unread tail still wins: not having read every row is a stronger qualification than
+  // any reason derived from the rows that were read.
+  if (rows.length > 100) return { linkStatus: "no_selectable_link_in_recent_history", deadline: null };
+  if (!newest) return { linkStatus: "no_selectable_link", deadline: null };
+  const deadline = newest.reason === "expired" ? isoDeadline(newest.link.expiresAt) : newest.reason === "activation_expired" ? isoDeadline(newest.link.activationExpiresAt) : null;
+  return { linkStatus: REASON_STATUS[newest.reason], deadline };
 }
 const connectPageUrl = () => `${new URL(oauthResource()).origin}/connect`;
 const handoffUrl = (id: string) => `${connectPageUrl()}?handoff=${id}`;
@@ -163,18 +216,37 @@ const CONNECT_START_PROMPT = '"Finish connecting Coord."';
 // names the exact Application user ID this grant belongs to, that user's link readiness,
 // and one unambiguous human action. A multi-account mismatch is therefore reported at the
 // first host call rather than discovered as an empty project list in the browser.
-function linkGuidance(linkStatus: LinkStatus, browseUrl: string) {
+// A link recorded against this exact Application user ID that cannot be selected is a
+// lifecycle fact, so naming a second account here is not merely unhelpful, it is wrong: the
+// grant and the link already belong to the same person. Each of these states therefore
+// names the exact reason, the recorded server deadline where one explains it, the owner
+// remedy, and says outright that signing in as another account will not help.
+const SAME_ACCOUNT = "This is not an account mismatch: a project link is recorded against this exact Application user ID, so signing in as another account will not produce a selectable one.";
+const NEW_GENERATION = "The deployment owner must install and activate a new generation of that project link for this exact Application user ID.";
+function unusableLinkGuidance(linkStatus: LinkStatus, deadline: string | null): string | undefined {
+  const recorded = deadline === null ? "" : ` of ${deadline}`;
+  if (linkStatus === "link_expired") return `That user's newest project link is past its recorded link access deadline${recorded}, so its authority has ended and it can never be selected or activated again. ${NEW_GENERATION} ${SAME_ACCOUNT}`;
+  if (linkStatus === "link_activation_expired") return `That user's newest project link was never activated and its recorded activation deadline${recorded} has passed, so that generation can no longer be activated. ${NEW_GENERATION} ${SAME_ACCOUNT}`;
+  if (linkStatus === "link_revoked") return `That user's newest project link is recorded as revoked: either a newer generation's install replaced it, or it was revoked deliberately. A revoked generation can never be selected again. ${NEW_GENERATION} ${SAME_ACCOUNT}`;
+  if (linkStatus === "link_source_unavailable") return `That user's newest project link is recorded, but the agent access source credential it depends on is no longer available: it was revoked, lapsed, expired, or no longer matches this link. The deployment owner must restore that source credential before any project link can be selected, then install and activate a new generation for this exact Application user ID. ${SAME_ACCOUNT}`;
+  if (linkStatus === "link_authority_unavailable") return `That user's newest project link is recorded, but its current authority is unavailable for a reason this check cannot name exactly. Ask the deployment owner to inspect that exact generation. ${NEW_GENERATION} ${SAME_ACCOUNT}`;
+  return undefined;
+}
+function linkGuidance(readiness: LinkReadiness, browseUrl: string) {
+  const linkStatus = readiness.linkStatus;
   if (linkStatus === "active_link_ready") return `That user has an active project link ready to select.`;
   if (linkStatus === "pending_link_needs_activation") return `That user has a project link that is not active yet: choose Activate this project link in section 2 of the Connect page first.`;
   if (linkStatus === "no_selectable_link_in_recent_history") return `No selectable project link appeared in the newest 100 recorded links for that user, and older links exist that this check did not read. Open ${browseUrl} and choose Show more project links in section 2 to read those older pages: an older active link may still be selectable there. If none is, install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account.`;
-  return `That user has no selectable project link. Either install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account: an OAuth grant stays bound to the user who approved it and cannot be moved to another Application user ID.`;
+  // Only a read absence reaches the multi-account remedy, which is the one state where a
+  // different username is genuinely a candidate explanation.
+  return unusableLinkGuidance(linkStatus, readiness.deadline) ?? `That user has no selectable project link. Either install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account: an OAuth grant stays bound to the user who approved it and cannot be moved to another Application user ID.`;
 }
 // A pending step carries its browser URL structurally, so no call site can reach the
 // pending wording without one and "Open undefined in a browser" cannot be written.
 type HostStep = { state: "pending"; url: string } | { state: "cancelled" | "expired"; restartable: boolean } | { state: "not_started" | "authorized_awaiting_host" | "connected" };
-function hostNext(step: HostStep, userId: Doc<"users">["_id"], linkStatus: LinkStatus): string {
+function hostNext(step: HostStep, userId: Doc<"users">["_id"], readiness: LinkReadiness): string {
   const account = `This host login is bound to Coord Application user ID ${userId}.`;
-  const link = linkGuidance(linkStatus, step.state === "pending" ? step.url : connectPageUrl());
+  const link = linkGuidance(readiness, step.state === "pending" ? step.url : connectPageUrl());
   const fresh = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
   // Cancelling or timing out ends this attempt only, so the ordinary remedy is another
   // attempt from this same chat. The fresh-host-login instruction is kept for the endings a
@@ -182,7 +254,12 @@ function hostNext(step: HostStep, userId: Doc<"users">["_id"], linkStatus: LinkS
   const again = `Ask ${CONNECT_START_PROMPT} here again to start a new attempt on this same host login and receive a new browser link. Nothing else was disconnected.`;
   if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
   if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
-  if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, refresh or re-list this host's tools, or restart its connection.`;
+  // The same per-grant caution coord_finish_connect gives: naming a reconnect beside a
+  // restart here sent the human down the one path that discards the binding they just made.
+  // A bound grant is exactly the case a fresh login would throw away, which is why the
+  // restartable endings below still offer another attempt on this same login: ending one
+  // attempt discards nothing, while re-authenticating to refresh a bound grant does.
+  if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, restart this host's session. Do not re-authenticate or re-run its login to refresh them: Connect state is per grant, so a new login mints a new grant that does not carry this connection and must be authorized in the browser again.`;
   if (step.state === "cancelled") return step.restartable
     ? `${account} ${link} This Connect attempt was cancelled, which ended that attempt only; its old browser link is dead for good. ${again}`
     : `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;
@@ -203,7 +280,7 @@ export const identity = query({ args: {}, handler: async ctx => {
   const user = await sessionUser(ctx);
   const links = await ownLinkRows(ctx, user._id);
   const visible = [];
-  for (const link of links.slice(0, 100)) if (await selectableLink(ctx, link)) visible.push(linkRow(link));
+  for (const link of links.slice(0, 100)) { const state = await linkState(ctx, link); if (state.selectable) visible.push(linkRow(link, state)); }
   const connections = await ownConnectionRows(ctx, user._id);
   return { userId: user._id, links: visible, linksMore: links.length > 100, connections: connections.slice(0, 100).map(connectionRow), connectionsMore: connections.length > 100 };
 } });
@@ -211,7 +288,7 @@ export const linkPage = query({ args: browseArgs, handler: async (ctx, args) => 
   const user = await sessionUser(ctx);
   const page = await ownLinks(ctx, user._id, args.cursor, browseSize(args.pageSize));
   const links = [];
-  for (const link of page.page) links.push({ ...linkRow(link), selectable: await selectableLink(ctx, link) });
+  for (const link of page.page) { const state = await linkState(ctx, link); links.push({ ...linkRow(link, state), selectable: state.selectable }); }
   return { links, complete: page.isDone, nextCursor: page.isDone ? null : page.continueCursor };
 } });
 export const connectionPage = query({ args: browseArgs, handler: async (ctx, args) => {
@@ -303,21 +380,25 @@ export const finish = internalMutation({ args: { bearer: v.string() }, handler: 
   // identical result and this mutation stays idempotent. A retry against a grant whose
   // attempt has since ended deliberately opens the next attempt instead, which is the whole
   // point of this path; it consumes one of the fixed attempts and nothing else.
-  const state = stateOf(handoff), linkStatus = await linkReadiness(ctx, access.user._id), url = handoffUrl(handoff.id);
-  return { state, handoffId: handoff.id, url, expiresAt: handoff.expiresAt, userId: access.user._id, linkStatus, next: hostNext(hostStep(state, url, restartable(handoff, access.grant._creationTime)), access.user._id, linkStatus) };
+  //
+  // The restart verdict and the link verdict are independent and both reach the human: a
+  // restartable ending still names why this user's own link cannot be selected, and an
+  // unusable link never suppresses the offer to start the next attempt.
+  const state = stateOf(handoff), readiness = await linkReadiness(ctx, access.user._id), url = handoffUrl(handoff.id);
+  return { state, handoffId: handoff.id, url, expiresAt: handoff.expiresAt, userId: access.user._id, linkStatus: readiness.linkStatus, next: hostNext(hostStep(state, url, restartable(handoff, access.grant._creationTime)), access.user._id, readiness) };
 } });
 export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
-  const linkStatus = await linkReadiness(ctx, access.user._id);
-  const account = { userId: access.user._id, linkStatus };
+  const readiness = await linkReadiness(ctx, access.user._id);
+  const account = { userId: access.user._id, linkStatus: readiness.linkStatus };
   const handoff = await latestAttempt(ctx, access.grant._id);
   if (!handoff) {
     const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
-    if (!connection) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, linkStatus) };
+    if (!connection) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, readiness) };
     const valid = await currentConnection(ctx, connection);
-    if (!valid.connection.rootCredentialId) return { state: "authorized_awaiting_host" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "authorized_awaiting_host" }, access.user._id, linkStatus) };
+    if (!valid.connection.rootCredentialId) return { state: "authorized_awaiting_host" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "authorized_awaiting_host" }, access.user._id, readiness) };
     await authenticate(ctx, connectIdentity(args.bearer, connection, access.grant._id), ["agent"], "projects.status");
-    return { state: "connected" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "connected" }, access.user._id, linkStatus) };
+    return { state: "connected" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "connected" }, access.user._id, readiness) };
   }
   await handoffGrant(ctx, handoff);
   if (handoff.state === "completed") {
@@ -328,14 +409,14 @@ export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler:
   // state names a link that would refuse the human who opened it. A restartable ending
   // names no link either: the successor's link does not exist until finish opens it.
   const state = stateOf(handoff), step = hostStep(state, handoffUrl(handoff.id), restartable(handoff, access.grant._creationTime));
-  return { state, handoffId: handoff.id, expiresAt: handoff.expiresAt, ...account, ...(step.state === "pending" ? { url: step.url } : {}), next: hostNext(step, access.user._id, linkStatus) };
+  return { state, handoffId: handoff.id, expiresAt: handoff.expiresAt, ...account, ...(step.state === "pending" ? { url: step.url } : {}), next: hostNext(step, access.user._id, readiness) };
 } });
 export const hostCancel = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
-  const linkStatus = await linkReadiness(ctx, access.user._id);
-  const account = { userId: access.user._id, linkStatus };
+  const readiness = await linkReadiness(ctx, access.user._id);
+  const account = { userId: access.user._id, linkStatus: readiness.linkStatus };
   const handoff = await latestAttempt(ctx, access.grant._id);
-  if (!handoff) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, linkStatus) };
+  if (!handoff) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, readiness) };
   // Classified once: the patch leaves this in-memory document untouched, so the reported
   // state is the pre-patch verdict mapped to cancelled, exactly as before. The same mapped
   // document decides restartability, so the guidance describes the attempt as it now stands
@@ -344,7 +425,7 @@ export const hostCancel = internalMutation({ args: { bearer: v.string() }, handl
   if (current === "pending") await ctx.db.patch(handoff._id, { state: "cancelled" });
   const settled: Doc<"connectHandoffs"> = current === "pending" ? { ...handoff, state: "cancelled" } : handoff;
   const state = stateOf(settled);
-  return { state, ...account, next: hostNext(hostStep(state, handoffUrl(settled.id), restartable(settled, access.grant._creationTime)), access.user._id, linkStatus) };
+  return { state, ...account, next: hostNext(hostStep(state, handoffUrl(settled.id), restartable(settled, access.grant._creationTime)), access.user._id, readiness) };
 } });
 export const confirmStatus = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
@@ -362,10 +443,14 @@ export const confirmStatus = internalMutation({ args: { bearer: v.string() }, ha
 export const inspectLink = internalQuery({ args: { id: v.string() }, handler: async (ctx, args) => {
   const link = await ctx.db.query("identityLinks").withIndex("by_stable_id", q => q.eq("id", args.id)).unique();
   if (!link) return null;
-  let eligible = true;
-  try { await currentLink(ctx, link, false); } catch { eligible = false; }
-  if (!link.active && link.activationExpiresAt <= Date.now()) eligible = false;
-  const lifecycle = link.revokedAt !== undefined ? "revoked" : link.expiresAt <= Date.now() ? "expired" : !link.active && link.activationExpiresAt <= Date.now() ? "activation_expired" : eligible ? "current" : "authority_unavailable";
+  // The same shared classifier, so the owner readback can never disagree with what the
+  // host and the browser say about one generation. Its lifecycle vocabulary is deliberately
+  // left as it was: src/connect-owner.ts matches these exact names, so a source-credential
+  // refusal is still reported here as authority_unavailable and the owner CLI's wording is
+  // unchanged. The reason split is a Connect-surface addition, not an owner contract change.
+  const state = await linkState(ctx, link);
+  const eligible = state.selectable;
+  const lifecycle = state.reason === null ? "current" : state.reason === "source_unavailable" ? "authority_unavailable" : state.reason;
   return { eligible, lifecycle, id: link.id, generation: link.generation, userId: link.userId, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: link.sourceCredentialId, scopes: link.scopes, activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt, linkId: link._id, active: link.active };
 } });
 

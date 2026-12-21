@@ -125,7 +125,20 @@ test("unconsented access exposes only onboarding tools; exact browser consent an
   assert.equal(completed.state, "authorized_awaiting_host");
   const finish = await (await rpc(f, "tools/call", { name: "coord_finish_connect", arguments: {} })).json() as { result: { content: Array<{ text: string }> } };
   assert.match(JSON.stringify(finish), /connected/);
-  assert.match(JSON.stringify(finish), /re-list/);
+  // Restart is the named way to discover project tools, and re-authenticating is named as the
+  // thing that discards this binding: /mcp reconnect on Claude Code ran a full OAuth
+  // authorization, minted a new grant and threw away the connection just completed.
+  assert.match(JSON.stringify(finish), /Restart this host's session to discover project tools/);
+  assert.match(JSON.stringify(finish), /Do not re-authenticate or re-run the host's login to refresh them/);
+  assert.match(JSON.stringify(finish), /Connect state is per grant, so a new login mints a new grant that does not carry this connection/);
+  assert.match(JSON.stringify(finish), /must be authorized in the browser again/);
+  assert.match(JSON.stringify(finish), /Automatic same-conversation refresh is host-dependent and unqualified/);
+  // No wording survives that names refreshing, re-listing or reconnecting as the remedy.
+  assert.doesNotMatch(JSON.stringify(finish), /re-list/);
+  assert.doesNotMatch(JSON.stringify(finish), /reconnect or restart/);
+  // The caution is conditional on a fresh login, never a claim about every host's reconnect:
+  // only Claude Code was exercised, so Codex is not characterised here.
+  assert.match(JSON.stringify(finish), /treat a host reconnect control the same way if it performs a fresh login/);
   const relisted = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string }> } };
   assert(relisted.result.tools.some(tool => tool.name === "coord_status"));
   const status = await f.call(connect.status, { handoffId: pending.handoffId }) as { state: string }; assert.equal(status.state, "connected");
@@ -709,12 +722,115 @@ test("every host Connect result names the exact application user, link readiness
   const inactive = await hostStatus();
   assert.equal(inactive.linkStatus, "pending_link_needs_activation");
   assert.match(inactive.next, /not active yet: choose Activate this project link in section 2/);
+  // A revoked link is still recorded against this exact Application user ID, so it is
+  // reported as revoked. Sending this host to a second account for a link it already holds
+  // is the exact harm this verdict exists to stop.
   f.patch(link.linkId, { active: true, revokedAt: Date.now() });
-  const missing = await hostStatus();
+  const revoked = await hostStatus();
+  assert.equal(revoked.linkStatus, "link_revoked");
+  assert.match(revoked.next, /recorded as revoked: either a newer generation's install replaced it, or it was revoked deliberately/);
+  assert.match(revoked.next, /must install and activate a new generation of that project link for this exact Application user ID/);
+  assert.match(revoked.next, /signing in as another account will not produce a selectable one/);
+  assert.doesNotMatch(revoked.next, /installed for a different username/);
+  assert.doesNotMatch(revoked.next, /cannot be moved to another Application user ID/);
+  assert.doesNotMatch(revoked.next, /That user has no selectable project link/);
+});
+
+test("an unusable project link reports its exact reason, the recorded deadline and the owner remedy", async () => {
+  // The live defect: the authority deadline of an installed generation passed while the
+  // host was signed in as exactly the user that generation was installed for.
+  const lapsed = await setup();
+  const expiresAt = Date.now() - 1_000;
+  lapsed.f.patch(lapsed.link.linkId, { expiresAt });
+  const expired = await lapsed.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(expired.linkStatus, "link_expired");
+  assert(expired.next.includes(`deadline of ${new Date(expiresAt).toISOString()}`), "the recorded server deadline is named as an exact UTC timestamp");
+  assert.match(expired.next, /past its recorded link access deadline/);
+  assert.match(expired.next, /must install and activate a new generation of that project link for this exact Application user ID/);
+  assert.match(expired.next, /signing in as another account will not produce a selectable one/);
+  assert.doesNotMatch(expired.next, /different username/);
+  assert.doesNotMatch(expired.next, /cannot be moved to another Application user ID/);
+  assert.doesNotMatch(expired.next, /That user has no selectable project link/);
+  // A missed activation window can never be recovered by Activate this project link, so
+  // guidance must stop naming that click.
+  const unactivated = await setup();
+  const activationExpiresAt = Date.now() - 2_000;
+  unactivated.f.patch(unactivated.link.linkId, { active: false, activationExpiresAt });
+  const stale = await unactivated.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(stale.linkStatus, "link_activation_expired");
+  assert(stale.next.includes(`deadline of ${new Date(activationExpiresAt).toISOString()}`));
+  assert.match(stale.next, /never activated and its recorded activation deadline/);
+  assert.doesNotMatch(stale.next, /choose Activate this project link in section 2/);
+  assert.doesNotMatch(stale.next, /different username/);
+  // A lapsed agent access credential is the owner's to restore first; a new generation on
+  // its own cannot be installed against a dead source.
+  const sourceless = await setup();
+  sourceless.f.patch(sourceless.f.find("credentials", "agent")._id, { lapsedAt: Date.now() });
+  const starved = await sourceless.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(starved.linkStatus, "link_source_unavailable");
+  assert.match(starved.next, /agent access source credential it depends on is no longer available/);
+  assert.match(starved.next, /must restore that source credential before any project link can be selected/);
+  assert.match(starved.next, /signing in as another account will not produce a selectable one/);
+  assert.doesNotMatch(starved.next, /different username/);
+  // No state invents a deadline it does not have.
+  assert.doesNotMatch(starved.next, /deadline of /);
+  const deliberate = await setup();
+  deliberate.f.patch(deliberate.link.linkId, { revokedAt: Date.now() });
+  assert.doesNotMatch((await deliberate.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).next, /deadline of /);
+});
+
+test("a grant whose user has no recorded project link at all keeps the multi-account remedy", async () => {
+  const { f } = await setup();
+  // A second Application user with no link of its own. Here a different username really is
+  // a candidate explanation, so this state keeps its original wording unchanged.
+  const other = await f.call(oauth.createUser, { method: { name: "other", profile: {} } }) as Doc<"users">["_id"];
+  f.browserUser = other; f.grant.userId = other;
+  const missing = await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(missing.state, "not_started"); assert.equal(missing.userId, other);
   assert.equal(missing.linkStatus, "no_selectable_link");
-  assert.match(missing.next, /no selectable project link/);
+  assert.match(missing.next, /That user has no selectable project link/);
   assert.match(missing.next, /installed for a different username, run a fresh host login signed in as that account/);
   assert.match(missing.next, /cannot be moved to another Application user ID/);
+  assert.doesNotMatch(missing.next, /recorded as revoked/);
+  assert.doesNotMatch(missing.next, /not an account mismatch/);
+});
+
+test("link rows keep the activation record, the live verdict and the reason as separate facts", async () => {
+  const { f, userId, link } = await setup();
+  // A real owner install of the next generation revokes the activated one, exactly as a
+  // deployment owner replacing authority does.
+  await installGenerations(f, userId, 1);
+  const rows = (await f.call(connect.linkPage, {}) as { links: Record<string, unknown>[] }).links;
+  const row = (generation: number) => rows.find(candidate => candidate.generation === generation)!;
+  const superseded = row(1);
+  assert.equal(superseded.linkId, link.linkId);
+  // The stored activation record stays true; only inForce reports whether it is live now,
+  // so the exact selector can no longer be read as current authority.
+  assert.equal(superseded.active, true); assert.equal(superseded.inForce, false);
+  assert.equal(superseded.selectable, false); assert.equal(superseded.revoked, true);
+  assert.equal(superseded.expired, false); assert.equal(superseded.reason, "revoked");
+  const replacement = row(2);
+  assert.equal(replacement.selectable, true); assert.equal(replacement.reason, null);
+  assert.equal(replacement.active, false); assert.equal(replacement.inForce, false);
+  assert.equal(replacement.revoked, false); assert.equal(replacement.expired, false);
+  // identity exposes only selectable rows and carries the same two verdicts.
+  const own = await f.call(connect.identity, {}) as { links: Record<string, unknown>[] };
+  assert.deepEqual(own.links.map(entry => [entry.generation, entry.active, entry.inForce, entry.reason]), [[2, false, false, null]]);
+  // Expiry and a starved source are separate recorded facts, not one shared sentence.
+  const aged = await setup();
+  aged.f.patch(aged.link.linkId, { expiresAt: Date.now() - 1 });
+  const agedRow = (await aged.f.call(connect.linkPage, {}) as { links: Record<string, unknown>[] }).links[0]!;
+  assert.equal(agedRow.reason, "expired"); assert.equal(agedRow.expired, true);
+  assert.equal(agedRow.revoked, false); assert.equal(agedRow.active, true); assert.equal(agedRow.inForce, false);
+  const starved = await setup();
+  starved.f.patch(starved.f.find("credentials", "agent")._id, { revokedAt: Date.now() });
+  const starvedRow = (await starved.f.call(connect.linkPage, {}) as { links: Record<string, unknown>[] }).links[0]!;
+  assert.equal(starvedRow.reason, "source_unavailable"); assert.equal(starvedRow.revoked, false);
+  assert.equal(starvedRow.expired, false); assert.equal(starvedRow.inForce, false);
+  // Classification reads only the signed-in user's own rows and adds no cross-user field.
+  const foreign = await starved.f.call(oauth.createUser, { method: { name: "foreign", profile: {} } }) as Doc<"users">["_id"];
+  starved.f.browserUser = foreign;
+  assert.deepEqual((await starved.f.call(connect.linkPage, {}) as { links: unknown[] }).links, []);
 });
 
 test("authorized, connected and terminal host states each carry their own exact next step", async () => {
@@ -729,7 +845,9 @@ test("authorized, connected and terminal host states each carry their own exact 
   const connected = await consented.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
   assert.equal(connected.state, "connected"); assert(connected.next.includes(consented.userId));
   assert.match(connected.next, /bound and a real project status read succeeded/);
-  assert.match(connected.next, /refresh or re-list this host's tools/);
+  assert.match(connected.next, /restart this host's session/);
+  assert.match(connected.next, /Do not re-authenticate or re-run its login to refresh them/);
+  assert.doesNotMatch(connected.next, /re-list/);
   const untouched = await setup();
   const nothing = await untouched.f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
   assert.equal(nothing.state, "not_started"); assert.equal(nothing.userId, untouched.userId);
@@ -752,6 +870,47 @@ test("authorized, connected and terminal host states each carry their own exact 
   assert.match(expired.next, /expired after its ten-minute window, which ended that attempt only/);
   assert.match(expired.next, /Ask "Finish connecting Coord\." here again to start a new attempt/);
   assert.doesNotMatch(expired.next, /codex mcp login or claude mcp login/);
+});
+
+// The restart verdict and the link verdict are independent facts about one grant, and both
+// reach the human. Losing either way round is a real failure: a restartable ending that hides
+// why the link cannot be used sends someone to a browser link that will refuse them, and an
+// unusable link that suppresses the restart offer sends them through a host login they do not
+// need. These states are produced together on purpose.
+test("a restartable ending and an unusable project link are both reported, neither suppressing the other", async () => {
+  const { f, link } = await setup();
+  const attempt = await handoff(f);
+  const expiresAt = Date.now() - 1_000;
+  f.patch(link.linkId, { expiresAt });
+  const cancelled = await f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
+  assert.equal(cancelled.state, "cancelled");
+  // Commit 1's exact reason and recorded deadline survive PR #4's restart path.
+  assert.equal(cancelled.linkStatus, "link_expired");
+  assert(cancelled.next.includes(`deadline of ${new Date(expiresAt).toISOString()}`), "the recorded link deadline is still named");
+  assert.match(cancelled.next, /past its recorded link access deadline/);
+  assert.match(cancelled.next, /must install and activate a new generation of that project link for this exact Application user ID/);
+  assert.match(cancelled.next, /signing in as another account will not produce a selectable one/);
+  // PR #4's restart offer survives Commit 1's classifier, and still does not name a relogin.
+  assert.match(cancelled.next, /ended that attempt only; its old browser link is dead for good/);
+  assert.match(cancelled.next, /Ask "Finish connecting Coord\." here again to start a new attempt/);
+  assert.doesNotMatch(cancelled.next, /codex mcp login or claude mcp login/);
+  // Neither verdict reintroduces the multi-account suggestion the link reason replaced.
+  assert.doesNotMatch(cancelled.next, /installed for a different username/);
+  assert.doesNotMatch(cancelled.next, /That user has no selectable project link/);
+  // hostStatus reports the same pair, and finish opens the successor attempt while still
+  // naming the unusable link rather than silently handing over a link that cannot be used.
+  const status = await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(status.state, "cancelled"); assert.equal(status.linkStatus, "link_expired");
+  assert.match(status.next, /Ask "Finish connecting Coord\." here again to start a new attempt/);
+  assert.match(status.next, /past its recorded link access deadline/);
+  const restarted = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string };
+  assert.equal(restarted.state, "pending");
+  assert.notEqual(restarted.handoffId, attempt.handoffId, "the successor is a fresh attempt with its own selector");
+  assert.equal(f.find("connectHandoffs", restarted.handoffId).attempt, 2);
+  assert.equal(f.find("connectHandoffs", attempt.handoffId).state, "cancelled", "the superseded row stays terminal history");
+  assert.equal(restarted.linkStatus, "link_expired");
+  assert.match(restarted.next, /past its recorded link access deadline/);
+  assert.doesNotMatch(restarted.next, /installed for a different username/);
 });
 
 test("added host guidance leaves the digested review tuple and its digest shape untouched", async () => {
@@ -816,16 +975,20 @@ test("readiness covers exactly the hundred rows identity exposes and reports an 
   const own = await boundary.f.call(connect.identity, {}) as { links: unknown[]; linksMore: boolean };
   assert.deepEqual(own.links, []); assert.equal(own.linksMore, true);
   assert.equal((await boundary.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).linkStatus, "no_selectable_link_in_recent_history");
-  // Exactly one hundred rows with nothing selectable is a read absence, so it stays the
-  // unqualified verdict that names the two real remedies.
+  // Exactly one hundred rows with nothing selectable is a fully read range, so it stays an
+  // unqualified verdict rather than the unread-tail sentinel.
   const bounded = await setup();
   bounded.f.patch(bounded.link.linkId, { revokedAt: Date.now() });
   seedRevokedLinks(bounded.f, bounded.userId, 99);
   const absent = await bounded.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
-  assert.equal(absent.linkStatus, "no_selectable_link");
-  assert.match(absent.next, /That user has no selectable project link/);
+  // Those hundred rows exist for this exact user, so the verdict names why the newest one
+  // cannot be selected instead of claiming no link, and still carries no unread-tail
+  // qualification: the bound really was fully read.
+  assert.equal(absent.linkStatus, "link_revoked");
+  assert.match(absent.next, /recorded as revoked/);
   assert.doesNotMatch(absent.next, /newest 100 recorded links/);
   assert.doesNotMatch(absent.next, /Show more project links/);
+  assert.doesNotMatch(absent.next, /different username/);
 });
 
 // Restarting an ended attempt. Cancellation and the ten-minute timeout are the only two
