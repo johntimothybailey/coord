@@ -1213,7 +1213,7 @@ test("bound project tools act on this grant's own project with no identity, targ
   f.patch(f.find("projects", "project")._id, { sharingApproved: true });
   // The advertised schemas never ask a host for an ID it cannot discover, and never ask it
   // to declare first-party capability names, which a host reads as an escalation request.
-  const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown>; required?: string[] } }> } };
+  const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown>; required?: string[] }; annotations?: { idempotentHint?: boolean } }> } };
   const advertised = new Map(listing.result.tools.map(tool => [tool.name, tool.inputSchema]));
   for (const name of ["coord_status", "coord_project_rules", "coord_review_memories", "coord_review_memory", "coord_propose_rule", "coord_request_rule_approval", "coord_approval_request", "coord_cancel_approval_request"]) {
     const schema = advertised.get(name); assert.ok(schema, name);
@@ -1221,6 +1221,11 @@ test("bound project tools act on this grant's own project with no identity, targ
     for (const field of ["backendId", "projectId", "requestId"]) assert.ok(!(schema.required ?? []).includes(field), `${name}.${field}`);
   }
   assert.deepEqual(advertised.get("coord_status")!.required ?? [], []);
+  // An optional requestId makes a host retry a second attempt, so the two writes that
+  // cannot absorb one must not advertise themselves as safe to repeat. Cancel still can.
+  const annotated = new Map(listing.result.tools.map(tool => [tool.name, tool.annotations]));
+  for (const name of ["coord_propose_rule", "coord_request_rule_approval"]) assert.equal(annotated.get(name)?.idempotentHint, false, name);
+  assert.equal(annotated.get("coord_cancel_approval_request")?.idempotentHint, true);
   // Two reads and three writes, every one of them called exactly as a host can call it.
   assert.equal((toolPayload(await callTool(f, "coord_status")).project as { id: string }).id, "project");
   assert.deepEqual(toolPayload(await callTool(f, "coord_project_rules")).rules, []);
@@ -1238,7 +1243,12 @@ test("bound project tools act on this grant's own project with no identity, targ
   assert.match(approvalRequestId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   assert.equal((toolPayload(await callTool(f, "coord_approval_request", { approvalRequestId })).envelope as { id: string }).id, approvalRequestId);
   assert.equal(toolPayload(await callTool(f, "coord_cancel_approval_request", { approvalRequestId })).state, "cancelled");
-  assert.equal(f.find("approvalRequests", approvalRequestId).state, "cancelled");
+  const cancelled = structuredClone(f.find("approvalRequests", approvalRequestId));
+  assert.equal(cancelled.state, "cancelled");
+  // Repeating cancel under a second generated request ID succeeds and leaves the exact
+  // record and the returned view untouched, which is why it keeps idempotentHint: true.
+  assert.equal(toolPayload(await callTool(f, "coord_cancel_approval_request", { approvalRequestId })).state, "cancelled");
+  assert.deepEqual(f.find("approvalRequests", approvalRequestId), cancelled);
   // Idempotency is preserved exactly: an explicit request ID still replays the identical
   // payload, and a generated one deliberately makes each call its own request.
   const pinned = toolPayload(await callTool(f, "coord_propose_rule", { ...proposal("rule_pinned"), requestId: "host_retry" }));
@@ -1254,6 +1264,11 @@ test("an explicit wrong target fails closed naming this connection's bound proje
   const { _id, _creationTime, ...project } = f.find("projects", "project"); void _id; void _creationTime;
   await f.context().db.insert("projects", { ...project, id: "other_project" });
   f.patch(f.find("credentials", "agent")._id, { projectIds: ["project", "other_project"] });
+  // An explicitly supplied correct target is honoured, not just tolerated: the same `??`
+  // branch that forwards a wrong target verbatim must forward a right one verbatim too.
+  for (const target of [{ backendId: "backend" }, { projectId: "project" }, { backendId: "backend", projectId: "project" }]) {
+    assert.equal((toolPayload(await callTool(f, "coord_status", target)).project as { id: string }).id, "project");
+  }
   const before = structuredClone(f.rows);
   for (const target of [{ projectId: "other_project" }, { backendId: "other_backend" }, { backendId: "other_backend", projectId: "other_project" }]) {
     const refused = toolError(await callTool(f, "coord_status", target));
