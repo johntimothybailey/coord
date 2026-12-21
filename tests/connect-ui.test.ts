@@ -1279,7 +1279,7 @@ test("a connection listing failure is reported on its own tab without disturbing
   } finally { f.restore(); }
 });
 
-test("Cancel pending connection is demoted, separated and warns that it burns this login grant", async () => {
+test("Cancel pending connection stays demoted and separated, and its warning names only what cancelling ends", async () => {
   const f = await browser("?handoff=" + "7".repeat(64), { existing: true, listing: { links: [[activeRow("cancellable-link")]] } });
   try {
     f.get("username").value = "cancel-warning"; await f.submit(); await f.submit();
@@ -1297,9 +1297,14 @@ test("Cancel pending connection is demoted, separated and warns that it burns th
     // The warning is static markup, so it is present before any read and cannot be dropped.
     // It is one concise sentence pair that still keeps every claim the human needs.
     const warning = connectHtml.slice(connectHtml.indexOf('id="cancel-warning"'), connectHtml.indexOf("</span>", connectHtml.indexOf('id="cancel-warning"')));
-    assert.match(warning, /Closes this host login grant/);
-    assert.match(warning, /it cannot be revived and a fresh host login \(codex mcp login or claude mcp login\) is required to start again/);
+    assert.match(warning, /Ends this pending attempt and its link, which cannot be revived/);
     assert.match(warning, /does not disconnect any established connection/);
+    // Cancelling no longer burns the grant, so the warning must not say it does and must not
+    // send the human through a host login they do not need. The exact question to ask and the
+    // hedge on it are stated authoritatively in this same card's own #handoff-note.
+    assert.match(warning, /or close this host login grant, which stays usable for a new link/);
+    assert.doesNotMatch(warning, /Closes this host login grant/);
+    assert.doesNotMatch(warning, /fresh host login/);
     assert.ok(warning.split(/\s+/).length < 35, "the warning stays concise");
     f.get("cancel").onclick!(); await until(() => f.get("handoff-note").textContent.includes("cancelled"));
     // One calm card states the outcome: no banner above it, no empty action bar below it.
