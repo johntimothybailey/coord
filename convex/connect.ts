@@ -10,6 +10,10 @@ import { CONNECT_BASELINE_SCOPE, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE, c
 import { CAPABILITIES, CLIENT_VERSION, PROTOCOL_VERSION } from "../src/protocol.js";
 
 export const HANDOFF_TTL_MS = 10 * 60_000;
+// A cancelled or timed-out attempt ends only itself, so one live grant may open successive
+// attempts. The cap keeps that bounded: rows are history and are never deleted, so an
+// unbounded restart loop would grow one grant's handoff list without limit.
+export const MAX_CONNECT_ATTEMPTS = 10;
 const selector = { handoffId: v.string() };
 const reviewArgs = { ...selector, linkId: v.id("identityLinks"), generation: v.number() };
 export async function verifiedAccess(ctx: AuthorityCtx, bearer: string) {
@@ -28,6 +32,30 @@ function stateOf(handoff: Doc<"connectHandoffs">) {
   if (handoff.state === "cancelled") return "cancelled" as const;
   if (handoff.state === "completed") return handoff.connectedAt === undefined ? "authorized_awaiting_host" as const : "connected" as const;
   return handoff.expiresAt <= Date.now() || handoff.absoluteExpiresAt <= Date.now() ? "expired" as const : "pending" as const;
+}
+// Rows written before attempts were numbered carry no attempt and are read as attempt 1, so
+// a grant that already holds exactly one terminal row restarts at attempt 2 instead of
+// staying terminal forever.
+const attemptOf = (handoff: Doc<"connectHandoffs">) => handoff.attempt ?? 1;
+// The newest attempt of one grant, chosen by the stored counter rather than by insertion
+// order or creation time: the index key is (grantId, attempt) and an unnumbered row sorts
+// below every numbered one, so a descending read is deterministic for old and new rows alike.
+function latestAttempt(ctx: QueryCtx | MutationCtx, grantId: string) {
+  return ctx.db.query("connectHandoffs").withIndex("by_grant_attempt", q => q.eq("grantId", grantId)).order("desc").first();
+}
+// Exactly two endings belong to the attempt itself: the human cancelled it, or its own
+// ten-minute window passed. Those may be followed by a new attempt on the same live grant,
+// which re-runs browser sign-in and exact-project consent in full and inherits nothing from
+// the row it follows. No other ending is restartable, but not every one of them names a fresh
+// host login: an attempt authorized in the browser is not restartable because it still has to
+// bind, and its guidance asks the host again rather than naming any login. The endings that do
+// name a fresh host login are the grant's own 24-hour cap, a grant already bound or whose
+// connection was withdrawn, and the attempt cap.
+function restartable(handoff: Doc<"connectHandoffs">, grantCreatedAt: number) {
+  const state = stateOf(handoff);
+  if (state !== "cancelled" && state !== "expired") return false;
+  if (handoff.absoluteExpiresAt <= Date.now() || grantCreatedAt + CONNECTION_CAP_MS <= Date.now()) return false;
+  return attemptOf(handoff) < MAX_CONNECT_ATTEMPTS;
 }
 async function ownHandoff(ctx: QueryCtx | MutationCtx, id: string) {
   if (!/^[a-f0-9]{64}$/.test(id)) fail("NOT_FOUND", "Connect attempt unavailable");
@@ -52,6 +80,10 @@ async function reviewTuple(ctx: QueryCtx | MutationCtx, handoff: Doc<"connectHan
   const eligible = handoff.originalScopes.filter(scope => grant.scopes.includes(scope) && link.scopes.includes(scope));
   const scopes = connectOfferedSubset(eligible);
   if (!scopes.includes(CONNECT_BASELINE_SCOPE)) fail("FORBIDDEN", "Connect requires current read scope to verify project access");
+  // handoffId is the first digested field, so a reviewed tuple belongs to one exact attempt.
+  // When a cancelled or timed-out attempt is followed by another on the same grant, the
+  // consent shown for the old one hashes to a different digest and cannot complete the new
+  // one, and complete's own selector still refuses the superseded row as terminal.
   const review = { handoffId: handoff.id, grantId: grant._id, userId: handoff.userId, clientId: handoff.clientId, resource: handoff.resource, grantCreatedAt: handoff.grantCreatedAt, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: source.id, linkId: link._id, generation: link.generation, scopes, absoluteExpiresAt: Math.min(handoff.absoluteExpiresAt, link.expiresAt, source.expiresAt, membership.expiresAt) };
   // Disclosure sits outside the digested tuple: the digest still covers exactly the
   // reviewed fields, so an already-issued review binding keeps its existing shape.
@@ -139,20 +171,30 @@ function linkGuidance(linkStatus: LinkStatus, browseUrl: string) {
 }
 // A pending step carries its browser URL structurally, so no call site can reach the
 // pending wording without one and "Open undefined in a browser" cannot be written.
-type HostStep = { state: "pending"; url: string } | { state: "not_started" | "authorized_awaiting_host" | "connected" | "cancelled" | "expired" };
+type HostStep = { state: "pending"; url: string } | { state: "cancelled" | "expired"; restartable: boolean } | { state: "not_started" | "authorized_awaiting_host" | "connected" };
 function hostNext(step: HostStep, userId: Doc<"users">["_id"], linkStatus: LinkStatus): string {
   const account = `This host login is bound to Coord Application user ID ${userId}.`;
   const link = linkGuidance(linkStatus, step.state === "pending" ? step.url : connectPageUrl());
   const fresh = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
+  // Cancelling or timing out ends this attempt only, so the ordinary remedy is another
+  // attempt from this same chat. The fresh-host-login instruction is kept for the endings a
+  // new attempt genuinely cannot follow, so it never sends someone to relogin needlessly.
+  const again = `Ask ${CONNECT_START_PROMPT} here again to start a new attempt on this same host login and receive a new browser link. Nothing else was disconnected.`;
   if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
   if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
   if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, refresh or re-list this host's tools, or restart its connection.`;
-  if (step.state === "cancelled") return `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;
-  if (step.state === "expired") return `${account} ${link} This Connect attempt expired or its authority is unavailable. ${fresh}`;
+  if (step.state === "cancelled") return step.restartable
+    ? `${account} ${link} This Connect attempt was cancelled, which ended that attempt only; its old browser link is dead for good. ${again}`
+    : `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;
+  if (step.state === "expired") return step.restartable
+    ? `${account} ${link} This Connect attempt expired after its ten-minute window, which ended that attempt only; its old browser link is dead for good. ${again}`
+    : `${account} ${link} This Connect attempt expired or its authority is unavailable. ${fresh}`;
   return `${account} ${link} No Connect attempt exists for this grant yet. Ask ${CONNECT_START_PROMPT} in an interactive host chat session to open a protected browser handoff for this exact user.`;
 }
-// One place builds the discriminated step, so a pending state and its URL cannot drift apart.
-const hostStep = (state: HostStep["state"], url: string): HostStep => state === "pending" ? { state, url } : { state };
+// One place builds the discriminated step, so a pending state and its URL cannot drift apart,
+// and only an actually ended attempt can carry a restart verdict.
+const hostStep = (state: HostStep["state"], url: string, restart = false): HostStep =>
+  state === "pending" ? { state, url } : state === "cancelled" || state === "expired" ? { state, restartable: restart } : { state };
 // Deliberately does not paginate: a reactive query journal is one opaque value per
 // query function, so only one .paginate() per function is safe, and identity already
 // reads two tables. A bounded non-failing read also preserves the pre-repair first
@@ -239,26 +281,36 @@ export const finish = internalMutation({ args: { bearer: v.string() }, handler: 
     await bindOAuth(ctx, connectIdentity(args.bearer, connection, access.grant._id));
     return { state: "bound" as const, backendId: connection.backendId, projectId: connection.projectId, grantId: access.grant._id, absoluteExpiresAt: connection.absoluteExpiresAt };
   }
-  let handoff = await ctx.db.query("connectHandoffs").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
-  if (!handoff) {
+  let handoff = await latestAttempt(ctx, access.grant._id);
+  // The lineage of whatever this grant last recorded is checked before it is used to decide
+  // anything, so a foreign or re-created grant can neither be reported nor counted against.
+  if (handoff && (handoff.userId !== access.user._id || handoff.clientId !== access.grant.clientId || handoff.resource !== access.grant.resource || handoff.grantCreatedAt !== access.grant._creationTime)) fail("UNAUTHORIZED", "Connect attempt mismatch");
+  // A first attempt, or the next one after this grant's own attempt was cancelled or timed
+  // out. The superseded row is left exactly as it stands: it keeps its own terminal state
+  // and its own selector, so it stays history and can never be revived, authorized or bound.
+  // Its successor gets a fresh random selector and its own ten-minute window, and still
+  // requires full browser sign-in and exact-project consent of its own.
+  if (!handoff || restartable(handoff, access.grant._creationTime)) {
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     const id = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
     const now = Date.now(), absoluteExpiresAt = access.grant._creationTime + CONNECTION_CAP_MS;
-    const rowId = await ctx.db.insert("connectHandoffs", { id, grantId: access.grant._id, userId: access.user._id, clientId: access.grant.clientId!, resource: access.grant.resource, grantCreatedAt: access.grant._creationTime, originalScopes: connectOfferedSubset(access.scopes), absoluteExpiresAt, createdAt: now, expiresAt: Math.min(now + HANDOFF_TTL_MS, absoluteExpiresAt), state: "pending" });
+    const rowId = await ctx.db.insert("connectHandoffs", { id, grantId: access.grant._id, attempt: handoff ? attemptOf(handoff) + 1 : 1, userId: access.user._id, clientId: access.grant.clientId!, resource: access.grant.resource, grantCreatedAt: access.grant._creationTime, originalScopes: connectOfferedSubset(access.scopes), absoluteExpiresAt, createdAt: now, expiresAt: Math.min(now + HANDOFF_TTL_MS, absoluteExpiresAt), state: "pending" });
     handoff = await ctx.db.get(rowId);
   }
   if (!handoff || handoff.userId !== access.user._id || handoff.clientId !== access.grant.clientId || handoff.resource !== access.grant.resource || handoff.grantCreatedAt !== access.grant._creationTime) fail("UNAUTHORIZED", "Connect attempt mismatch");
   // Deterministic additions only: the same inputs produce the same userId, linkStatus and
   // next, so a lost reply retried against an unchanged link state still returns an
-  // identical result and this mutation stays idempotent.
+  // identical result and this mutation stays idempotent. A retry against a grant whose
+  // attempt has since ended deliberately opens the next attempt instead, which is the whole
+  // point of this path; it consumes one of the fixed attempts and nothing else.
   const state = stateOf(handoff), linkStatus = await linkReadiness(ctx, access.user._id), url = handoffUrl(handoff.id);
-  return { state, handoffId: handoff.id, url, expiresAt: handoff.expiresAt, userId: access.user._id, linkStatus, next: hostNext(hostStep(state, url), access.user._id, linkStatus) };
+  return { state, handoffId: handoff.id, url, expiresAt: handoff.expiresAt, userId: access.user._id, linkStatus, next: hostNext(hostStep(state, url, restartable(handoff, access.grant._creationTime)), access.user._id, linkStatus) };
 } });
 export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
   const linkStatus = await linkReadiness(ctx, access.user._id);
   const account = { userId: access.user._id, linkStatus };
-  const handoff = await ctx.db.query("connectHandoffs").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
+  const handoff = await latestAttempt(ctx, access.grant._id);
   if (!handoff) {
     const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
     if (!connection) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, linkStatus) };
@@ -273,29 +325,36 @@ export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler:
     if (stateOf(handoff) === "connected") await authenticate(ctx, connectIdentity(args.bearer, valid.connection, access.grant._id), ["agent"], "projects.status");
   }
   // The browser URL is reported only while this attempt can still be authorized, so no
-  // state names a link that would refuse the human who opened it.
-  const state = stateOf(handoff), step = hostStep(state, handoffUrl(handoff.id));
+  // state names a link that would refuse the human who opened it. A restartable ending
+  // names no link either: the successor's link does not exist until finish opens it.
+  const state = stateOf(handoff), step = hostStep(state, handoffUrl(handoff.id), restartable(handoff, access.grant._creationTime));
   return { state, handoffId: handoff.id, expiresAt: handoff.expiresAt, ...account, ...(step.state === "pending" ? { url: step.url } : {}), next: hostNext(step, access.user._id, linkStatus) };
 } });
 export const hostCancel = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
   const linkStatus = await linkReadiness(ctx, access.user._id);
   const account = { userId: access.user._id, linkStatus };
-  const handoff = await ctx.db.query("connectHandoffs").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
+  const handoff = await latestAttempt(ctx, access.grant._id);
   if (!handoff) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, linkStatus) };
   // Classified once: the patch leaves this in-memory document untouched, so the reported
-  // state is the pre-patch verdict mapped to cancelled, exactly as before.
+  // state is the pre-patch verdict mapped to cancelled, exactly as before. The same mapped
+  // document decides restartability, so the guidance describes the attempt as it now stands
+  // rather than as it was a moment earlier.
   const current = stateOf(handoff);
   if (current === "pending") await ctx.db.patch(handoff._id, { state: "cancelled" });
-  const state = current === "pending" ? "cancelled" as const : current;
-  return { state, ...account, next: hostNext({ state }, access.user._id, linkStatus) };
+  const settled: Doc<"connectHandoffs"> = current === "pending" ? { ...handoff, state: "cancelled" } : handoff;
+  const state = stateOf(settled);
+  return { state, ...account, next: hostNext(hostStep(state, handoffUrl(settled.id), restartable(settled, access.grant._creationTime)), access.user._id, linkStatus) };
 } });
 export const confirmStatus = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
   const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
   if (!connection) fail("UNAUTHORIZED", "Connect binding unavailable");
   await authenticate(ctx, connectIdentity(args.bearer, connection, access.grant._id), ["agent"], "projects.status");
-  const handoff = await ctx.db.query("connectHandoffs").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
+  // The completed attempt is always this grant's newest: finish stops opening attempts once
+  // a connection exists, and only a pending attempt can be completed. A superseded terminal
+  // row is therefore never the one stamped here.
+  const handoff = await latestAttempt(ctx, access.grant._id);
   if (handoff?.state === "completed" && handoff.connectedAt === undefined) await ctx.db.patch(handoff._id, { connectedAt: Date.now() });
   return { state: "connected" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt };
 } });

@@ -162,7 +162,11 @@ test("cancel cannot disconnect established consent or revive a terminal handoff;
   assert.deepEqual(connection.scopes, ["coord:read"]); assert.equal(connection.revokedAt, undefined);
   const other = await setup(), abandoned = await handoff(other.f);
   await other.f.call(connect.hostCancel, { bearer: "actual-access" });
-  assert.equal((await handoff(other.f)).state, "cancelled");
+  // Cancelling ends that attempt alone: the next finish opens a new one on the same grant,
+  // and the cancelled row stays cancelled and still completes nothing.
+  const successor = await handoff(other.f);
+  assert.equal(successor.state, "pending"); assert.notEqual(successor.handoffId, abandoned.handoffId);
+  assert.equal(other.f.find("connectHandoffs", abandoned.handoffId).state, "cancelled");
   await assert.rejects(other.f.call(connect.complete, { ...other.link, handoffId: abandoned.handoffId, digest: reviewed.digest }), rejected);
 });
 
@@ -734,16 +738,20 @@ test("authorized, connected and terminal host states each carry their own exact 
   await handoff(abandoned.f);
   const cancelled = await abandoned.f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
   assert.equal(cancelled.state, "cancelled"); assert.equal(cancelled.userId, abandoned.userId); assert.equal(cancelled.linkStatus, "active_link_ready");
-  assert.match(cancelled.next, /cancelled and cannot be revived/);
-  assert.match(cancelled.next, /codex mcp login or claude mcp login/);
+  // A cancelled attempt that this grant can still follow says so, and deliberately does not
+  // send the user back through a host login they do not need.
+  assert.match(cancelled.next, /ended that attempt only; its old browser link is dead for good/);
+  assert.match(cancelled.next, /Ask "Finish connecting Coord\." here again to start a new attempt/);
+  assert.doesNotMatch(cancelled.next, /codex mcp login or claude mcp login/);
   assert.equal((await abandoned.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).state, "cancelled");
   const stale = await setup();
   const attempt = await handoff(stale.f);
   stale.f.patch(stale.f.find("connectHandoffs", attempt.handoffId)._id, { expiresAt: Date.now() - 1 });
   const expired = await stale.f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
-  assert.equal(expired.state, "expired"); assert.equal(expired.url, undefined);
-  assert.match(expired.next, /expired or its authority is unavailable/);
-  assert.match(expired.next, /codex mcp login or claude mcp login/);
+  assert.equal(expired.state, "expired"); assert.equal(expired.url, undefined, "a dead attempt names no browser link, and its successor has none yet");
+  assert.match(expired.next, /expired after its ten-minute window, which ended that attempt only/);
+  assert.match(expired.next, /Ask "Finish connecting Coord\." here again to start a new attempt/);
+  assert.doesNotMatch(expired.next, /codex mcp login or claude mcp login/);
 });
 
 test("added host guidance leaves the digested review tuple and its digest shape untouched", async () => {
@@ -764,6 +772,10 @@ test("onboarding tool descriptions require the host to relay the user, readiness
   assert.match(described.coord_finish_connect!, /needs Activate this project link, is missing, or merely did not appear in the newest hundred recorded links/);
   assert.match(described.coord_connect_status!, /installed under a different username sees that mismatch immediately/);
   assert.match(described.coord_cancel_connect!, /Report its returned userId, linkStatus and next/);
+  // Cancelling is idempotent and agents reach for it to tidy up, so its description must not
+  // leave an agent telling the user their only remedy is another host login.
+  assert.match(described.coord_cancel_connect!, /it ends this attempt alone/);
+  assert.match(described.coord_cancel_connect!, /receive a new browser link/);
 });
 
 // Direct row seeding supplies link volume only: no handler wrote these rows, they confer
@@ -814,4 +826,189 @@ test("readiness covers exactly the hundred rows identity exposes and reports an 
   assert.match(absent.next, /That user has no selectable project link/);
   assert.doesNotMatch(absent.next, /newest 100 recorded links/);
   assert.doesNotMatch(absent.next, /Show more project links/);
+});
+
+// Restarting an ended attempt. Cancellation and the ten-minute timeout are the only two
+// endings that belong to the attempt rather than to the grant, so each may be followed by a
+// new attempt on the same live host login. Every other ending stays terminal. A superseded
+// row is never revived: it keeps its own state and its own selector and completes nothing.
+const handoffRows = (f: ConnectFixture) => [...f.rows.values()].filter(row => row._table === "connectHandoffs");
+const expire = (f: ConnectFixture, handoffId: string) => f.patch(f.find("connectHandoffs", handoffId)._id, { expiresAt: Date.now() - 1 });
+// One grant's own recorded attempt as rows written before attempts were numbered look. No
+// handler wrote it and it confers nothing; it pins the deployed-data case, where a grant
+// already holds exactly one ended handoff and must become restartable rather than stay dead.
+function seedUnnumberedAttempt(f: ConnectFixture, userId: string, ended: "cancelled" | "expired") {
+  const createdAt = f.grant._creationTime + 1;
+  return f.seed("connectHandoffs", { id: "c".repeat(64), grantId: f.grant._id, userId, clientId: f.grant.clientId, resource: f.grant.resource, grantCreatedAt: f.grant._creationTime, originalScopes: OFFERED, absoluteExpiresAt: f.grant._creationTime + CONNECTION_CAP_MS, createdAt, expiresAt: ended === "expired" ? Date.now() - 1 : createdAt + connect.HANDOFF_TTL_MS, state: ended === "cancelled" ? "cancelled" : "pending" });
+}
+
+test("a cancelled attempt ends only itself and the same live grant opens the next attempt", async () => {
+  for (const by of ["browser", "host"] as const) {
+    const { f } = await setup();
+    const first = await handoff(f);
+    if (by === "browser") await f.call(connect.cancel, { handoffId: first.handoffId });
+    else await f.call(connect.hostCancel, { bearer: "actual-access" });
+    assert.equal(f.find("connectHandoffs", first.handoffId).state, "cancelled", by);
+    const second = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string; url: string; expiresAt: number };
+    assert.equal(second.state, "pending", by);
+    assert.notEqual(second.handoffId, first.handoffId, "a new attempt never reuses a dead selector");
+    assert.match(second.handoffId, /^[a-f0-9]{64}$/);
+    assert.equal(second.url, `${site}/connect?handoff=${second.handoffId}`);
+    assert(second.next.includes(second.url), by);
+    // Its own ten-minute window, which this change deliberately leaves at ten minutes.
+    assert.equal(connect.HANDOFF_TTL_MS, 10 * 60_000);
+    assert(second.expiresAt > Date.now() + connect.HANDOFF_TTL_MS - 5_000, "the successor opens a full fresh window");
+    assert.equal(handoffRows(f).length, 2, "the cancelled attempt is kept as history, never rewritten");
+    assert.equal(f.find("connectHandoffs", first.handoffId).state, "cancelled", by);
+    // The successor is pending, so a further retry is the ordinary idempotent read again.
+    assert.deepEqual(await f.call(connect.finish, { bearer: "actual-access" }), second, by);
+    assert.equal(handoffRows(f).length, 2, by);
+  }
+});
+
+test("a ten-minute timeout ends only that attempt and the next one is genuinely usable", async () => {
+  const { f, link } = await setup();
+  const first = await handoff(f);
+  expire(f, first.handoffId);
+  const timedOut = await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+  assert.equal(timedOut.state, "expired");
+  assert.match(timedOut.next, /expired after its ten-minute window, which ended that attempt only/);
+  const second = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string; expiresAt: number };
+  assert.equal(second.state, "pending");
+  assert.notEqual(second.handoffId, first.handoffId);
+  assert(second.expiresAt > Date.now() + connect.HANDOFF_TTL_MS - 5_000);
+  assert.equal(handoffRows(f).length, 2);
+  // Full browser sign-in and exact-project consent again: nothing is inherited.
+  const view = await f.call(connect.review, { handoffId: second.handoffId, ...link }) as { state: string; digest: string };
+  assert.equal(view.state, "pending");
+  const done = await f.call(connect.complete, { handoffId: second.handoffId, ...link, digest: view.digest }) as { state: string };
+  assert.equal(done.state, "authorized_awaiting_host");
+  assert.equal((await f.call(connect.finish, { bearer: "actual-access" }) as { state: string }).state, "bound");
+  assert.equal(f.find("connectHandoffs", first.handoffId).state, "pending", "the timed-out row is left exactly as it stood");
+  assert.equal((await f.call(connect.status, { handoffId: first.handoffId }) as { state: string }).state, "expired");
+});
+
+test("a superseded attempt cannot be authorized or bound, and its consent cannot complete its successor", async () => {
+  const { f, link } = await setup();
+  const first = await handoff(f);
+  const shown = await f.call(connect.review, { handoffId: first.handoffId, ...link }) as { digest: string };
+  await f.call(connect.cancel, { handoffId: first.handoffId });
+  const second = await f.call(connect.finish, { bearer: "actual-access" }) as { state: string; handoffId: string };
+  assert.equal(second.state, "pending"); assert.notEqual(second.handoffId, first.handoffId);
+  const before = structuredClone(f.rows);
+  // handoffId is a digested field, so consent the browser recorded against the dead attempt
+  // hashes to a digest the successor does not accept.
+  await assert.rejects(f.call(connect.complete, { handoffId: second.handoffId, ...link, digest: shown.digest }), code("IDEMPOTENCY_CONFLICT"));
+  // The dead attempt is still refused on its own selector, so neither row can be authorized.
+  await assert.rejects(f.call(connect.complete, { handoffId: first.handoffId, ...link, digest: shown.digest }), code("FORBIDDEN"));
+  assert.deepEqual(f.rows, before);
+  assert(![...f.rows.values()].some(row => row._table === "mcpConnections"));
+  assert.deepEqual(await f.call(connect.review, { handoffId: first.handoffId, ...link }), { state: "cancelled", review: null, digest: null, offer: null });
+  const fresh = await f.call(connect.review, { handoffId: second.handoffId, ...link }) as { digest: string; review: { handoffId: string } };
+  assert.notEqual(fresh.digest, shown.digest, "the successor's reviewed tuple is its own");
+  assert.equal(fresh.review.handoffId, second.handoffId);
+  await f.call(connect.complete, { handoffId: second.handoffId, ...link, digest: fresh.digest });
+  await rpc(f, "tools/call", { name: "coord_finish_connect", arguments: {} });
+  assert.equal((await f.call(connect.status, { handoffId: second.handoffId }) as { state: string }).state, "connected");
+  // Binding the successor leaves the dead attempt dead and claims nothing on its behalf.
+  assert.equal(f.find("connectHandoffs", first.handoffId).state, "cancelled");
+  assert.equal(f.find("connectHandoffs", first.handoffId).connectedAt, undefined);
+  assert.equal((await f.call(connect.status, { handoffId: first.handoffId }) as { state: string }).state, "cancelled");
+});
+
+test("a bound grant and a withdrawn connection are terminal for the grant, so no attempt opens", async () => {
+  const { f, link } = await setup();
+  const consent = await reviewed(f, link);
+  const bound = await f.call(connect.finish, { bearer: "actual-access" }) as { state: string };
+  assert.equal(bound.state, "bound"); assert.equal(handoffRows(f).length, 1);
+  await rpc(f, "tools/call", { name: "coord_finish_connect", arguments: {} });
+  assert.equal((await f.call(connect.status, { handoffId: consent.handoffId }) as { state: string }).state, "connected");
+  // Cancellation cannot end an authorized attempt, so nothing here becomes restartable.
+  const cancelled = await f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
+  assert.equal(cancelled.state, "connected");
+  assert.doesNotMatch(cancelled.next, /start a new attempt/);
+  assert.equal((await f.call(connect.finish, { bearer: "actual-access" }) as { state: string }).state, "bound");
+  assert.equal(handoffRows(f).length, 1);
+  const connection = [...f.rows.values()].find(row => row._table === "mcpConnections")!;
+  f.patch(String(connection._id), { revokedAt: Date.now() });
+  const after = structuredClone(f.rows);
+  await assert.rejects(f.call(connect.finish, { bearer: "actual-access" }), code("UNAUTHORIZED"));
+  assert.deepEqual(f.rows, after, "a withdrawn connection writes no replacement attempt");
+  assert.equal(handoffRows(f).length, 1);
+});
+
+test("past the grant's own twenty-four-hour deadline an ended attempt is never followed", async () => {
+  const { f } = await setup();
+  const first = await handoff(f);
+  await f.call(connect.cancel, { handoffId: first.handoffId });
+  f.grant._creationTime = Date.now() - CONNECTION_CAP_MS - 1;
+  const before = structuredClone(f.rows);
+  await assert.rejects(f.call(connect.finish, { bearer: "actual-access" }), code("UNAUTHORIZED"));
+  await assert.rejects(f.call(connect.hostStatus, { bearer: "actual-access" }), code("UNAUTHORIZED"));
+  await assert.rejects(f.call(connect.hostCancel, { bearer: "actual-access" }), code("UNAUTHORIZED"));
+  assert.deepEqual(f.rows, before, "an elapsed cap writes no successor");
+  assert.equal(handoffRows(f).length, 1);
+});
+
+test("one grant's attempt allowance is fixed, and its last word is the fresh host login", async () => {
+  const { f } = await setup();
+  const ids = [(await handoff(f)).handoffId];
+  // Nine further restarts are allowed, so the tenth attempt is the last this grant can hold.
+  for (let restart = 1; restart <= 9; restart++) {
+    await f.call(connect.hostCancel, { bearer: "actual-access" });
+    const next = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string };
+    assert.equal(next.state, "pending", `restart ${restart}`);
+    ids.push(next.handoffId);
+  }
+  assert.equal(new Set(ids).size, 10, "every attempt has its own selector");
+  assert.equal(handoffRows(f).length, 10);
+  const spent = await f.call(connect.hostCancel, { bearer: "actual-access" }) as HostResult;
+  assert.equal(spent.state, "cancelled");
+  assert.match(spent.next, /cancelled and cannot be revived/);
+  assert.match(spent.next, /codex mcp login or claude mcp login/);
+  const refused = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string };
+  assert.equal(refused.state, "cancelled", "a spent allowance opens no eleventh attempt");
+  assert.equal(refused.handoffId, ids[9]);
+  assert.match(refused.next, /cancelled and cannot be revived/);
+  assert.match(refused.next, /codex mcp login or claude mcp login/);
+  assert.doesNotMatch(refused.next, /here again to start a new attempt/);
+  assert.equal(handoffRows(f).length, 10, "rows stay bounded by the fixed allowance");
+  assert.equal((await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).state, "cancelled");
+});
+
+test("concurrent finish on an ended attempt yields one successor, not two", async () => {
+  const { f } = await setup();
+  const first = await handoff(f);
+  await f.call(connect.cancel, { handoffId: first.handoffId });
+  // This fixture runs each handler as one serialized transaction, so this is the serialized
+  // outcome Convex OCC produces after a retry, not evidence of real runtime contention.
+  const results = await Promise.allSettled([f.call(connect.finish, { bearer: "actual-access" }), f.call(connect.finish, { bearer: "actual-access" })]);
+  assert.deepEqual(results.map(result => result.status), ["fulfilled", "fulfilled"]);
+  const [one, two] = results.map(result => (result as PromiseFulfilledResult<{ state: string; handoffId: string }>).value);
+  assert.equal(one!.state, "pending");
+  assert.deepEqual(one, two, "the second call reads the attempt the first opened");
+  assert.equal(handoffRows(f).length, 2);
+  assert.deepEqual(handoffRows(f).map(row => row.state).sort(), ["cancelled", "pending"]);
+});
+
+test("a grant whose only recorded attempt predates attempt numbering becomes restartable", async () => {
+  for (const ended of ["cancelled", "expired"] as const) {
+    const { f, userId, link } = await setup();
+    const legacy = seedUnnumberedAttempt(f, userId, ended);
+    assert.equal(f.rows.get(legacy)!.attempt, undefined, "the deployed row carries no attempt number");
+    assert.equal((await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult).state, ended);
+    const successor = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult & { handoffId: string };
+    assert.equal(successor.state, "pending", ended);
+    assert.notEqual(successor.handoffId, String(f.rows.get(legacy)!.id));
+    assert.equal(handoffRows(f).length, 2, ended);
+    // The unnumbered row reads as attempt 1, so the successor is attempt 2 and is what every
+    // grant-scoped read now returns, while the old row keeps its own selector and state.
+    assert.equal((await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult & { handoffId: string }).handoffId, successor.handoffId, ended);
+    const view = await f.call(connect.review, { handoffId: successor.handoffId, ...link }) as { state: string; digest: string };
+    assert.equal(view.state, "pending", ended);
+    await f.call(connect.complete, { handoffId: successor.handoffId, ...link, digest: view.digest });
+    assert.equal((await f.call(connect.finish, { bearer: "actual-access" }) as { state: string }).state, "bound", ended);
+    assert.equal(f.rows.get(legacy)!.state, ended === "cancelled" ? "cancelled" : "pending", "the superseded row is never rewritten");
+    assert.equal(f.rows.get(legacy)!.attempt, undefined, "and is never renumbered");
+  }
 });

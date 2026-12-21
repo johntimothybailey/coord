@@ -121,7 +121,7 @@ The tool supplies a fresh protected `/connect?handoff=...` URL for the authentic
 
 Expect **Project authorized — awaiting your host**, and an inline instruction saying it is not connected yet. Return to that interactive host chat session and ask **“Finish connecting Coord again, then show its current project status.”** The retry binds the existing exact consent, executes a real project status read, and reports **connected**, which the card states differently. Choose **Refresh** in the account menu to read the same distinction. OAuth consent or a displayed handoff alone is not connected evidence.
 
-**Cancel:** **Cancel pending connection** or chat `coord_cancel_connect` abandons only this pending attempt. It does not disconnect an established connection. Cancelled/expired attempts cannot revive; start a fresh host OAuth grant. Closing the page sends no cancellation. Read `coord_connect_status` after a lost response. The handoff's bounded lifetime never extends the original connection cap.
+**Cancel:** **Cancel pending connection** or chat `coord_cancel_connect` abandons only this pending attempt. It does not disconnect an established connection. A cancelled or timed-out attempt and its browser link are dead for good, but ending it ends nothing else: ask the host **“Finish connecting Coord.”** again and it opens a **new** attempt on the same host login, with a new handoff ID and a new browser link, which again needs full browser sign-in and exact-project consent. One grant allows a fixed ten attempts; past that, and for every other terminal ending — the grant's own twenty-four-hour cap elapsed, the grant already bound, its connection disconnected — `next` says to run a fresh host login instead. Closing the page sends no cancellation. Read `coord_connect_status` after a lost response. The handoff's bounded lifetime never extends the original connection cap.
 
 ## 5. Check refusal, uncertainty and cleanup
 
@@ -133,8 +133,10 @@ Expect **Project authorized — awaiting your host**, and an inline instruction 
 | Register a host asking for an execution, supervision, artifact, verification or messaging permission | Connect does not offer it. The review lists it under the permissions it is leaving out, and the connection receives only the offered subset. |
 | Ask the owner for a link selecting a permission outside the Connect offer | The plan is refused with the supported selections named, and no file or authority is written. |
 | Ask an agent to withdraw an approval request another person made through the same source agent | Refused. Only the person who asked, or a project human, can withdraw it. |
-| Cancel a pending attempt, then retry its old link | Cancelled terminal state; no new consent. |
-| Open an expired attempt | Expired/unavailable; start a new host attempt. Never change clocks to fake qualification. |
+| Cancel a pending attempt, then retry its old link | Cancelled terminal state; no new consent on that selector. |
+| Cancel a pending attempt, then ask the host to finish connecting again | A new pending attempt with a different handoff ID and browser link, after a fresh exact-project consent. The cancelled one stays cancelled. |
+| Open an expired attempt | Expired/unavailable; ask the host to finish connecting again for a new attempt. Never change clocks to fake qualification. |
+| Cancel and restart until the allowance is spent | The tenth restart is refused: one grant allows ten attempts in total, so the first attempt plus nine restarts exhausts it and `next` then names a fresh host login. |
 | Lose a reply after authorize/complete/link | **Outcome uncertain**; refresh/read status for that exact ID before retrying. No rollback claim. |
 | Choose **Disconnect this exact connection**, then ask for project status in chat | Selected connection is revoked; the next protected operation is refused. |
 | Disconnect the connection bound to the handoff open in that same browser tab | Section 4 stops claiming a state for it and says that handoff's connection is no longer active; it never keeps reading **Connected**. The confirmed disconnect and the other listings are unaffected. |

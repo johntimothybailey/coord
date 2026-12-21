@@ -22,7 +22,15 @@ export const oauthLineage = {
   absoluteExpiresAt: v.optional(v.number()),
 };
 export default defineSchema({
-  connectHandoffs: defineTable({ id: v.string(), grantId: v.string(), userId: v.id("users"), clientId: v.string(), resource: v.string(), grantCreatedAt: v.number(), originalScopes: v.array(v.string()), absoluteExpiresAt: v.number(), createdAt: v.number(), expiresAt: v.number(), state: v.union(v.literal("pending"), v.literal("completed"), v.literal("cancelled")), linkId: v.optional(v.id("identityLinks")), generation: v.optional(v.number()), reviewDigest: v.optional(v.string()), connectedAt: v.optional(v.number()) }).index("by_stable_id", ["id"]).index("by_grant", ["grantId"]),
+  // attempt numbers the successive Connect attempts of one OAuth grant. It is optional so
+  // that rows written before numbering existed validate unchanged; connect.ts reads a
+  // missing value as attempt 1, which is what makes a grant that already holds a single
+  // terminal row restartable rather than permanently terminal. A missing field sorts below
+  // every number in a Convex index, so by_grant_attempt still returns such a row for its
+  // own grant and returns the newest numbered attempt once one exists. by_grant is retained
+  // deliberately: it is prefix-equivalent for grant-scoped reads, and keeping it means no
+  // request still executing older code loses its index during the deploy that adds the new one.
+  connectHandoffs: defineTable({ id: v.string(), grantId: v.string(), attempt: v.optional(v.number()), userId: v.id("users"), clientId: v.string(), resource: v.string(), grantCreatedAt: v.number(), originalScopes: v.array(v.string()), absoluteExpiresAt: v.number(), createdAt: v.number(), expiresAt: v.number(), state: v.union(v.literal("pending"), v.literal("completed"), v.literal("cancelled")), linkId: v.optional(v.id("identityLinks")), generation: v.optional(v.number()), reviewDigest: v.optional(v.string()), connectedAt: v.optional(v.number()) }).index("by_stable_id", ["id"]).index("by_grant", ["grantId"]).index("by_grant_attempt", ["grantId", "attempt"]),
   users: defineTable({ enabled: v.boolean(), createdAt: v.number(), disabledAt: v.optional(v.number()) }),
   identityLinks: defineTable({ id: v.string(), generation: v.number(), userId: v.id("users"), backendId: v.string(), projectId: v.string(), sourceCredentialId: v.string(), sourceDocumentId: v.id("credentials"), memberId: v.string(), scopes: v.array(v.string()), activationExpiresAt: v.number(), expiresAt: v.number(), active: v.boolean(), revokedAt: v.optional(v.number()) }).index("by_stable_id", ["id"]).index("by_user_backend", ["userId", "backendId"]).index("by_user_backend_generation", ["userId", "backendId", "generation"]).index("by_user_backend_revoked", ["userId", "backendId", "revokedAt"]),
   memberships: defineTable({ linkId: v.id("identityLinks"), generation: v.number(), userId: v.id("users"), backendId: v.string(), projectId: v.string(), sourceCredentialId: v.string(), memberId: v.string(), expiresAt: v.number(), active: v.boolean(), revokedAt: v.optional(v.number()) }).index("by_link", ["linkId"]),
