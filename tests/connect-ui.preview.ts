@@ -17,10 +17,12 @@ let active=false,state="pending",failNext=false,statusRefused=false;const revoke
 // disconnect, so the separate "could not be refreshed" message and Reload connections appear
 // and the following reload recovers; ?fixture-fail=status makes connect:status refuse this
 // handoff from the next disconnect onward, as the backend does once the revoked row it is
-// bound to stops being current, so the repaired section 4 note is visible; ?fixture-links=none
-// empties the link listing so the no-selectable-link warnings in sections 2, 3 and 4 appear;
-// ?fixture-fail=links serves link page one normally and then fails Show more project links,
-// so the withdrawn project controls and the unread-listing notes in sections 3 and 4 appear.
+// bound to stops being current, so the repaired note in 4. Bind project to this agent session
+// is visible; ?fixture-links=none empties the link listing so the no-selectable-link warnings
+// in the step line, in 3. Approve agent login request and in 4. Bind project to this agent
+// session all appear; ?fixture-fail=links serves link page one normally and then fails Show
+// more project links, so the withdrawn project controls, the unread-listing notes in steps 3
+// and 4 and the unavailable (never zero) listing label all appear.
 const params=new URLSearchParams(location.search),singlePage=params.get("fixture-connections")==="single",failReload=params.get("fixture-fail")==="connections",failStatus=params.get("fixture-fail")==="status",failLinks=params.get("fixture-fail")==="links",noLinks=params.get("fixture-links")==="none";
 const page=(all,cursor)=>{const index=cursor?Number(cursor):0,complete=index>=all.length-1;return{rows:all[index]||[],complete,nextCursor:complete?null:String(index+1)};};
 const linkPages=()=>noLinks?[[]]:[[{linkId:"fixture-link",generation:2,backendId:"fixture-backend",projectId:"fixture-project",sourceCredentialId:"fixture-agent",scopes:["coord:read"],activationExpiresAt:Date.now()+600000,expiresAt:Date.now()+3600000,active,selectable:true}],[{linkId:"fixture-stale-link",generation:1,backendId:"fixture-backend",projectId:"fixture-project",sourceCredentialId:"fixture-agent",scopes:["coord:read"],activationExpiresAt:Date.now()-600000,expiresAt:Date.now()+3600000,active:false,selectable:false}]];
@@ -37,7 +39,7 @@ switch(request.path){case"authSignin:startSignInWithUsernamePasskey":value={succ
 const server = createServer((request, response) => {
   const path = new URL(request.url!, "http://127.0.0.1").pathname;
   response.setHeader("Cache-Control", "no-store");
-  if (path === "/connect") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end(connectHtml.replace('<script src="/connect/app.js" defer>', '<script src="/fixture.js"></script><script src="/connect/app.js" defer>').replace('<main>', '<main><p role="note" style="padding:12px;border:2px solid #a65c00">FIXTURE ONLY · fake authenticator and RPC. No account, project authority or human qualification. Fixture-only rehearsal switches: ?fixture-connections=single, ?fixture-fail=connections, ?fixture-fail=status, ?fixture-fail=links, ?fixture-links=none, and &amp;request= for the OAuth step.</p>')); }
+  if (path === "/connect") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end(connectHtml.replace('<script src="/connect/app.js" defer>', '<script src="/fixture.js"></script><script src="/connect/app.js" defer>').replace('<main>', '<main><p role="note" style="padding:12px;border:2px solid #a65c00">FIXTURE ONLY · fake authenticator and RPC. No account, project authority or human qualification. Fixture-only rehearsal switches: ?fixture-connections=single, ?fixture-fail=connections, ?fixture-fail=status, ?fixture-fail=links, ?fixture-links=none, ?request= for the OAuth focus card, ?handoff= for the binding focus card, and neither for the pending-link focus card and the tabbed management view.</p>')); }
   else if (path === "/fixture.js" || path === "/connect/app.js") { response.setHeader("Content-Type", "text/javascript"); response.end(path === "/fixture.js" ? fixture : connectJs); }
   else if (path === "/connect/style.css") { response.setHeader("Content-Type", "text/css"); response.end(connectCss); }
   else { response.statusCode = 404; response.end("Fixture route unavailable"); }
@@ -49,10 +51,19 @@ server.listen(0, "127.0.0.1", () => {
   // Each rehearsal of the three separate post-disconnect outcomes, all fixture data only.
   console.log(`UI fixture only (one connection page, complete-set disconnect message): ${base}&fixture-connections=single`);
   console.log(`UI fixture only (disconnect whose reload fails once): ${base}&fixture-fail=connections`);
-  // The OAuth step, the repaired section 4 note after disconnecting this tab's own handoff,
-  // and the no-selectable-link warnings each need their own rehearsal entry point.
-  console.log(`UI fixture only (OAuth step 3 with its inline note and restated decision): http://127.0.0.1:${address.port}/connect?request=fixture-request`);
+  // 3. Approve agent login request, the repaired note in 4. Bind project to this agent session
+  // after disconnecting this tab's own handoff, and the no-selectable-link warnings each need
+  // their own rehearsal entry point.
+  console.log(`UI fixture only (3. Approve agent login request, with its inline note and restated decision): http://127.0.0.1:${address.port}/connect?request=fixture-request`);
   console.log(`UI fixture only (disconnect this tab's own handoff connection): ${base}&fixture-fail=status`);
   console.log(`UI fixture only (no selectable project link for this account): ${base}&fixture-links=none`);
   console.log(`UI fixture only (Show more project links fails, withdrawing the project controls): ${base}&fixture-fail=links`);
+  // The redesigned workflow-first layout promotes exactly one focus card, so the two states
+  // that have no request and no handoff need their own entry point: a usable pending link
+  // is promoted to Activate your new project link, and once it is active the same page
+  // becomes the tabbed Connections / Project links management view.
+  console.log(`UI fixture only (pending-link focus card, then the tabbed management view after activating): http://127.0.0.1:${address.port}/connect`);
+  // Both selectors at once: step 3 renders above step 4 and both stay above the collapsed
+  // project links and existing connections drawer.
+  console.log(`UI fixture only (OAuth request and project handoff open together): ${base}&request=fixture-request`);
 });
