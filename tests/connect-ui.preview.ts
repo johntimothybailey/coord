@@ -17,10 +17,12 @@ let active=false,state="pending",failNext=false,statusRefused=false;const revoke
 // disconnect, so the separate "could not be refreshed" message and Reload connections appear
 // and the following reload recovers; ?fixture-fail=status makes connect:status refuse this
 // handoff from the next disconnect onward, as the backend does once the revoked row it is
-// bound to stops being current, so the repaired section 4 note is visible; ?fixture-links=none
-// empties the link listing so the no-selectable-link warnings in sections 2, 3 and 4 appear;
-// ?fixture-fail=links serves link page one normally and then fails Show more project links,
-// so the withdrawn project controls and the unread-listing notes in sections 3 and 4 appear.
+// bound to stops being current, so the repaired note in 4. Bind project to this agent session
+// is visible; ?fixture-links=none empties the link listing so the no-selectable-link warnings
+// in the step line, in 3. Approve agent login request and in 4. Bind project to this agent
+// session all appear; ?fixture-fail=links serves link page one normally and then fails Show
+// more project links, so the withdrawn project controls, the unread-listing notes in steps 3
+// and 4 and the unavailable (never zero) listing label all appear.
 const params=new URLSearchParams(location.search),singlePage=params.get("fixture-connections")==="single",failReload=params.get("fixture-fail")==="connections",failStatus=params.get("fixture-fail")==="status",failLinks=params.get("fixture-fail")==="links",noLinks=params.get("fixture-links")==="none";
 const page=(all,cursor)=>{const index=cursor?Number(cursor):0,complete=index>=all.length-1;return{rows:all[index]||[],complete,nextCursor:complete?null:String(index+1)};};
 const linkPages=()=>noLinks?[[]]:[[{linkId:"fixture-link",generation:2,backendId:"fixture-backend",projectId:"fixture-project",sourceCredentialId:"fixture-agent",scopes:["coord:read"],activationExpiresAt:Date.now()+600000,expiresAt:Date.now()+3600000,active,selectable:true}],[{linkId:"fixture-stale-link",generation:1,backendId:"fixture-backend",projectId:"fixture-project",sourceCredentialId:"fixture-agent",scopes:["coord:read"],activationExpiresAt:Date.now()-600000,expiresAt:Date.now()+3600000,active:false,selectable:false}]];
@@ -49,9 +51,10 @@ server.listen(0, "127.0.0.1", () => {
   // Each rehearsal of the three separate post-disconnect outcomes, all fixture data only.
   console.log(`UI fixture only (one connection page, complete-set disconnect message): ${base}&fixture-connections=single`);
   console.log(`UI fixture only (disconnect whose reload fails once): ${base}&fixture-fail=connections`);
-  // The OAuth step, the repaired section 4 note after disconnecting this tab's own handoff,
-  // and the no-selectable-link warnings each need their own rehearsal entry point.
-  console.log(`UI fixture only (OAuth step 3 with its inline note and restated decision): http://127.0.0.1:${address.port}/connect?request=fixture-request`);
+  // 3. Approve agent login request, the repaired note in 4. Bind project to this agent session
+  // after disconnecting this tab's own handoff, and the no-selectable-link warnings each need
+  // their own rehearsal entry point.
+  console.log(`UI fixture only (3. Approve agent login request, with its inline note and restated decision): http://127.0.0.1:${address.port}/connect?request=fixture-request`);
   console.log(`UI fixture only (disconnect this tab's own handoff connection): ${base}&fixture-fail=status`);
   console.log(`UI fixture only (no selectable project link for this account): ${base}&fixture-links=none`);
   console.log(`UI fixture only (Show more project links fails, withdrawing the project controls): ${base}&fixture-fail=links`);

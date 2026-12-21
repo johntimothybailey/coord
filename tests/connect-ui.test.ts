@@ -43,6 +43,22 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
   for (const match of connectHtml.matchAll(/<(\w+)[^>]*\bid="([^"]+)"([^>]*)>/g)) { const element = new Element(match[1]!); element.hidden = match[3]!.includes("hidden"); elements.set(match[2]!, element); all.push(element); }
+  // The scrape above is flat, so static markup nesting is reconstructed from connectHtml
+  // itself. Without it, asserting that a badge is "visible" would only read its own hidden
+  // flag and would pass while an ancestor is not rendered at all — exactly the case for
+  // #secondary-badge, which lives inside the drawer toggle that the tabbed view hides.
+  const ancestry = new Map<string, string[]>();
+  {
+    const open: (string | undefined)[] = [];
+    for (const match of connectHtml.matchAll(/<(\/?)([a-z0-9!]+)([^>]*)>/g)) {
+      const tag = match[2]!;
+      if (["!doctype", "meta", "link", "input", "br", "img", "hr"].includes(tag)) continue;
+      if (match[1] === "/") { open.pop(); continue; }
+      const id = /\bid="([^"]+)"/.exec(match[3]!)?.[1];
+      if (id) ancestry.set(id, open.filter((value): value is string => value !== undefined));
+      open.push(id);
+    }
+  }
   const storage = new Storage(), calls: { path: string; args: Record<string, unknown> }[] = [];
   const history: string[] = [], navigation: string[] = [];
   const userId = options.userId ?? "public-user";
@@ -116,9 +132,18 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
     return Response.json({ status: "success", value, logLines: [] });
   });
   const get = (id: string) => elements.get(id)!;
+  // Visible means actually rendered: the element's own hidden flag and every ancestor's,
+  // following real parents for dynamically created nodes and connectHtml's nesting for the
+  // static ones.
+  const visible = (target: Element | string): boolean => {
+    let node = typeof target === "string" ? get(target) : target;
+    for (;;) { if (node.hidden) return false; if (!node.parent) break; node = node.parent; }
+    const id = [...elements].find(([, element]) => element === node)?.[0];
+    return (ancestry.get(id ?? "") ?? []).every(ancestor => !get(ancestor).hidden);
+  };
   await startConnect();
   const submit = async () => { get("signin-form").onsubmit!({ preventDefault() {} }); await until(() => !get("login").disabled); };
-  return { get, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, submit, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
+  return { get, visible, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, submit, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
 }
 
 test("Connect routes derive public origins, preserve security headers and version fixed assets without changing approval routes", async () => {
@@ -491,14 +516,15 @@ test("listed link rows that are not selectable never claim that no project link 
 });
 
 test("the page keeps every numbered Connect step that host chat guidance names and orders the workflow above the listings", () => {
-  // Host guidance in convex/connect.ts sends people to "section 2" and names the exact
-  // control labels below, so this markup must keep each of them resolvable.
+  // Host guidance in convex/connect.ts sends people to "section 2" (convex/connect.ts:136-137)
+  // and to "section 4" (convex/connect.ts:147) and names the exact control labels below, so
+  // every one of those numbered headings must exist literally in this markup.
   assert.ok(connectHtml.includes('<h2 class="card-title">1. Sign in</h2>'));
   assert.ok(connectHtml.includes('<h2 class="panel-title">2. Project links</h2>'));
-  for (const [label, step] of [["Approve agent login request", "Step 3 of 4"], ["Bind project to this agent session", "Step 4 of 4"], ["Activate your new project link", "Step 2 of 4"]] as const) {
-    assert.ok(connectHtml.includes(`<h2 class="card-title">${label}</h2>`), label);
-    assert.ok(connectHtml.includes(step), step);
-  }
+  assert.ok(connectHtml.includes('<h2 class="card-title">3. Approve agent login request</h2>'));
+  assert.ok(connectHtml.includes('<h2 class="card-title">4. Bind project to this agent session</h2>'));
+  for (const step of ["Step 1 of 4", "Step 2 of 4", "Step 3 of 4", "Step 4 of 4"]) assert.ok(connectHtml.includes(step), step);
+  assert.ok(connectHtml.includes('<h2 class="card-title">Activate your new project link</h2>'));
   for (const label of ["Sign in", "Project link", "Approve client", "Bind project"]) assert.ok(connectHtml.includes(`<span class="step-label">${label}</span>`), label);
   for (const label of ["Activate this project link", "Review exact connection", "Authorize this exact project connection", "Cancel pending connection", "Authorized project", "Existing project connections"]) assert.ok(connectHtml.includes(label), label);
   // Disconnect's exact consequence is stated once, where both the drawer and the tab show it,
@@ -719,9 +745,12 @@ test("a failed link page withdraws the project controls and never leaves a note 
     assert.doesNotMatch(f.get("step-progress").textContent, /lists no selectable project link/);
     for (const id of ["review", "project-choice", "project-label", "project-row", "complete", "binding-summary", "binding-scopes", "binding-details"]) assert.equal(f.get(id).hidden, true, id);
     assert.equal(f.get("cancel").hidden, false, "cancelling the pending attempt never depended on a link");
-    // A failure stays visible on the collapsed drawer rather than hiding behind it.
-    assert.equal(f.get("secondary-badge").hidden, false);
+    // In drawer view the badge's ancestors are rendered, so the failure really is on screen
+    // without expanding anything, and the drawer summary reports the listing as unavailable
+    // rather than as a zero count it never read.
+    assert.equal(f.visible("secondary-badge"), true);
     assert.match(f.get("secondary-badge").textContent, /Project link listing failed to read/);
+    assert.match(f.get("secondary-summary").textContent, /Project links \(unavailable\) and existing connections \(1\)/);
     // Recovery re-reads page one and restores exactly what that page supports.
     f.setFailPage(null);
     control(f.get("links"), "Reload project links")!.onclick!();
@@ -903,26 +932,101 @@ test("with no workflow open the two listings are independent tabs and a failure 
     assert.equal(f.get("tab-connections").textContent, "Connections (1)"); assert.equal(f.get("tab-links").textContent, "Project links (1)");
     assert.equal(f.get("tab-connections").className, "tab-btn active"); assert.equal(f.get("tab-links").className, "tab-btn");
     assert.equal(f.get("tab-connections").attributes.get("aria-pressed"), "true"); assert.equal(f.get("tab-links").attributes.get("aria-pressed"), "false");
-    assert.equal(f.get("connections-panel").hidden, false); assert.equal(f.get("links-panel").hidden, true);
+    assert.equal(f.visible("connections-panel"), true); assert.equal(f.get("links-panel").hidden, true);
     f.get("tab-links").onclick!();
-    assert.equal(f.get("links-panel").hidden, false); assert.equal(f.get("connections-panel").hidden, true);
+    assert.equal(f.visible("links-panel"), true); assert.equal(f.get("connections-panel").hidden, true);
     assert.equal(f.get("tab-links").className, "tab-btn active");
     // A link listing failure shows its own reload control and never disables the other tab,
-    // its records or Disconnect.
+    // its records or Disconnect. The failed tab says the listing is unavailable; it must
+    // never report an unread listing as an empty one.
     f.setFailPage("links");
-    control(f.get("links"), "Reload project links") ?? assert.ok(true);
     f.get("refresh").onclick!(); await until(() => !!control(f.get("links"), "Reload project links") && !f.get("refresh").disabled);
     assert.equal(cards(f.get("links")).length, 0);
+    assert.equal(f.get("tab-links").textContent, "Project links (unavailable)");
+    assert.equal(f.get("tab-links").className, "tab-btn active failed");
     assert.match(f.get("secondary-badge").textContent, /Project link listing failed to read/);
     f.get("tab-connections").onclick!();
-    assert.equal(f.get("connections-panel").hidden, false);
+    assert.equal(f.visible("connections-panel"), true);
     assert.equal(cards(f.get("connection-list")).length, 1, "the other tab is untouched by the failure");
     assert(control(f.get("connection-list"), "Disconnect this exact connection"), "Disconnect stays reachable");
+    // Switching away does not launder the failure: the Project links tab still says so.
+    assert.equal(f.get("tab-links").textContent, "Project links (unavailable)");
+    assert.equal(f.get("tab-links").className, "tab-btn failed");
     f.setFailPage(null);
     f.get("tab-links").onclick!();
     control(f.get("links"), "Reload project links")!.onclick!();
     await until(() => cards(f.get("links")).length === 1);
+    assert.equal(f.get("tab-links").textContent, "Project links (1)");
+    assert.equal(f.get("tab-links").className, "tab-btn active");
     assert.equal(f.get("secondary-badge").hidden, true);
+  } finally { f.restore(); }
+});
+
+// The idle tabbed view renders no drawer toggle at all, so #secondary-badge is not on screen
+// there however its own hidden flag reads. A link listing that fails while the human is
+// reading Connections must therefore report itself on the always-rendered Project links tab,
+// and must not pull the active tab away from the Disconnect control they are using.
+test("a link listing failure while the Connections tab is active shows on the Project links tab and never steals focus from Disconnect", async () => {
+  const f = await browser("", { listing: { links: [[activeRow("quiet-link")]], connections: [[{ connectionId: "kept-connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false }]] } });
+  try {
+    f.get("username").value = "failure-while-reading-connections"; await f.submit(); await f.submit();
+    assert.equal(f.get("tab-connections").className, "tab-btn active", "Connections is the tab in use");
+    f.setFailPage("links");
+    f.get("refresh").onclick!();
+    await until(() => f.get("tab-links").textContent === "Project links (unavailable)" && !f.get("refresh").disabled);
+    // Reported where it can actually be read, and never as an absence this page never read.
+    assert.equal(f.visible("tab-links"), true);
+    assert.equal(f.get("tab-links").className, "tab-btn failed");
+    assert.doesNotMatch(f.get("tab-links").textContent, /\(0\)/);
+    assert.doesNotMatch(f.get("secondary-summary").textContent, /Project links \(0\)/);
+    // The drawer badge still carries the text, but it is not rendered in the tabbed view, so
+    // it cannot be the only place a failure is announced.
+    assert.equal(f.get("secondary-badge").hidden, false, "the drawer badge still holds the failure text");
+    assert.equal(f.get("secondary-toggle").hidden, true);
+    assert.equal(f.visible("secondary-badge"), false, "and is not on screen while the tabs are showing");
+    // Nothing moved the human off Connections, and Disconnect is still rendered and enabled.
+    assert.equal(f.get("tab-connections").className, "tab-btn active");
+    assert.equal(f.visible("connections-panel"), true);
+    assert.equal(f.get("links-panel").hidden, true);
+    assert.equal(cards(f.get("connection-list")).length, 1);
+    const disconnect = control(f.get("connection-list"), "Disconnect this exact connection");
+    assert(disconnect, "Disconnect is still rendered");
+    assert.equal(f.visible(disconnect), true, "Disconnect is still on screen");
+    assert.equal(disconnect.disabled, false, "Disconnect is still actionable");
+    // The failed listing's own reload control is one tab click away and really rendered.
+    f.get("tab-links").onclick!();
+    const reload = control(f.get("links"), "Reload project links");
+    assert(reload && f.visible(reload), "the failed listing offers a visible reload");
+    assert.equal(f.get("tab-links").className, "tab-btn active failed");
+    // Recovery clears every failure surface at once.
+    f.setFailPage(null);
+    reload.onclick!();
+    await until(() => cards(f.get("links")).length === 1 && !f.get("refresh").disabled);
+    assert.equal(f.get("tab-links").textContent, "Project links (1)");
+    assert.equal(f.get("tab-links").className, "tab-btn active");
+    assert.equal(f.get("secondary-badge").hidden, true);
+  } finally { f.restore(); }
+});
+
+// The symmetric case: a connection listing failure while Project links is active.
+test("a connection listing failure is reported on its own tab without disturbing the project links tab", async () => {
+  const f = await browser("", { listing: { links: [[activeRow("intact-link")]] } });
+  try {
+    f.get("username").value = "connection-listing-failure"; await f.submit(); await f.submit();
+    f.get("tab-links").onclick!();
+    f.setFailPage("connections");
+    f.get("refresh").onclick!();
+    await until(() => f.get("tab-connections").textContent === "Connections (unavailable)" && !f.get("refresh").disabled);
+    assert.equal(f.get("tab-connections").className, "tab-btn failed");
+    assert.equal(f.visible("tab-connections"), true);
+    assert.doesNotMatch(f.get("tab-connections").textContent, /\(0\)/);
+    assert.equal(f.get("tab-links").className, "tab-btn active", "the healthy tab keeps focus and no failure mark");
+    assert.equal(f.get("tab-links").textContent, "Project links (1)");
+    assert.equal(cards(f.get("links")).length, 1);
+    assert.deepEqual(cards(f.get("links")).map(card => badgeOf(card)[0]), ["Active"], "the healthy listing keeps its exact record and badge");
+    f.get("tab-connections").onclick!();
+    const reload = control(f.get("connection-list"), "Reload connections");
+    assert(reload && f.visible(reload));
   } finally { f.restore(); }
 });
 

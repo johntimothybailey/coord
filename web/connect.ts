@@ -327,17 +327,25 @@ export async function startConnect(): Promise<void> {
     pill(3, handoffStep === "actionable" ? "current" : handoffStep === "settled" ? "done" : handoffStep === "unavailable" ? "warn" : "idle",
       handoffStep === "absent" ? "Not open on this page" : handoffStep === "actionable" ? "Awaiting your decision" : handoffState === "connected" ? "Connected" : handoffState === "authorized_awaiting_host" ? "Awaiting host" : "Unavailable");
   };
-  // Counts and any listing failure stay visible on the collapsed drawer and on the tabs, so
-  // a failure is never hidden behind a closed drawer and the reload control is one click away.
+  const unread = (key: Section) => key === "links" ? linksUnavailable : connectionsUnavailable;
+  // An unread listing is not an empty one. A section whose page read failed reports
+  // "unavailable" rather than a count, because "(0)" would assert an absence this page
+  // never read, and that is exactly the claim a human would act on.
+  const sectionCount = (key: Section) => unread(key) ? "unavailable" : `${counts[key]}${cursors[key] ? "+" : ""}`;
+  // Counts and any listing failure stay visible wherever the listings currently live. In the
+  // tabbed view the failure is marked on the affected tab button itself, which is always on
+  // screen, rather than only inside #secondary-badge: that badge sits inside the drawer
+  // toggle and is therefore not rendered at all while the tabs are showing. The active tab is
+  // deliberately never switched for a failure, so a link-listing failure cannot pull the
+  // human away from Disconnect in the connection listing they are already reading.
   const listingChrome = () => {
-    const linkCount = `${counts.links}${cursors.links ? "+" : ""}`, connectionCount = `${counts.connections}${cursors.connections ? "+" : ""}`;
-    text("tab-links", `Project links (${linkCount})`);
-    text("tab-connections", `Connections (${connectionCount})`);
-    $("tab-links").className = activeTab === "links" ? "tab-btn active" : "tab-btn";
-    $("tab-connections").className = activeTab === "connections" ? "tab-btn active" : "tab-btn";
-    $("tab-links").setAttribute("aria-pressed", activeTab === "links" ? "true" : "false");
-    $("tab-connections").setAttribute("aria-pressed", activeTab === "connections" ? "true" : "false");
-    text("secondary-summary", `Project links (${linkCount}) and existing connections (${connectionCount})`);
+    const tabLabel = (key: Section) => `${key === "links" ? "Project links" : "Connections"} (${sectionCount(key)})`;
+    const tabClass = (key: Section) => `tab-btn${activeTab === key ? " active" : ""}${unread(key) ? " failed" : ""}`;
+    for (const [id, key] of [["tab-links", "links"], ["tab-connections", "connections"]] as const) {
+      text(id, tabLabel(key)); $(id).className = tabClass(key);
+      $(id).setAttribute("aria-pressed", activeTab === key ? "true" : "false");
+    }
+    text("secondary-summary", `Project links (${sectionCount("links")}) and existing connections (${sectionCount("connections")})`);
     const failed = linksUnavailable || connectionsUnavailable;
     note("secondary-badge", !failed ? "" : linksUnavailable && connectionsUnavailable ? "Both listings failed to read" : linksUnavailable ? "Project link listing failed to read" : "Connection listing failed to read");
   };
