@@ -42,6 +42,7 @@ const display = (value: unknown) => JSON.stringify(value, null, 2).replace(/[\p{
 // the popover behind it and is what Copy ID copies, so no truncation can be mistaken
 // for the value compared against an owner link plan.
 const truncateId = (value: string) => value.length <= 20 ? value : `${value.slice(0, 8)}…${value.slice(-6)}`;
+const signinDefaultNote = "Sign in or create an account with a passkey. No project authority is granted by login.";
 export function decode64(value: string): Uint8Array<ArrayBuffer> { return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(value.length / 4) * 4, "=")), c => c.charCodeAt(0)); }
 const encode64 = (value: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(value))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 export function creationOptions(value: unknown): PublicKeyCredentialCreationOptions {
@@ -246,6 +247,11 @@ export async function startConnect(): Promise<void> {
     finally { if (epoch === generation) busy(false); }
   };
   const badge = (id: string, label: string, tone: Tone) => { const element = $(id); element.className = `badge badge-${tone}`; element.textContent = cleanText(label); element.hidden = !label; };
+  // The exact signed-out shape of step 1. Every exit from a passkey attempt — cancel, sign
+  // out, a username edit, a cancelled or failed prompt, and a completed sign-in — returns the
+  // card to this one state, so a retained new-account confirmation or retry can never be left
+  // on screen beside a username it no longer belongs to.
+  const resetSignin = () => { text("signin-hero", "Sign in with a passkey"); badge("signin-badge", "", "warn"); text("login", "Continue with passkey"); text("signin-note", signinDefaultNote); };
   // A compact two-column key/value grid, now living inside each card's one Exact details
   // disclosure. Every value is escaped, and an optional badge beside it carries a verdict
   // the human must not have to infer from prose — "Unverified label" beside a declared
@@ -740,32 +746,73 @@ export async function startConnect(): Promise<void> {
     } finally { guidanceHeld = false; }
     refreshGuidance();
   }
+  // Signing in to an account that already exists has nothing for the human to confirm, so the
+  // click that fetches the challenge is the click that opens the authenticator: one click, not
+  // two. The deliberate second step survives for exactly one case — a username the server
+  // reports as brand new — because a typo there would silently create a phantom account with no
+  // project authority, and that confirmation screen is given its own hero and amber badge so it
+  // can never read as the same button pressed twice.
   $("signin-form").onsubmit = event => { event.preventDefault(); void attempt(async epoch => {
     const username = $("username") as HTMLInputElement;
-    if (!ceremony || ceremony.username !== username.value) {
+    // A retained ceremony is spent at most once, and only for the exact username it was
+    // fetched for, so a challenge can never be replayed or used for a different account.
+    let selected = ceremony?.username === username.value ? ceremony : undefined;
+    ceremony = undefined;
+    if (!selected) {
       const start = object(await publicMutation("authSignin:startSignInWithUsernamePasskey", { username: username.value })); if (epoch !== generation) return;
       if (start.success !== true || !["register", "authenticate"].includes(String(start.step))) throw new Error("Sign in unavailable");
-      ceremony = { username: username.value, step: start.step as "register" | "authenticate", options: start.options };
-      text("login", ceremony.step === "register" ? "Create account with passkey" : "Sign in with passkey");
-      // The confirmation belongs inside the card holding the decision, not in a banner above it.
-      text("signin-note", ceremony.step === "register" ? "This username is new. Confirm it is correct, then choose Create account with passkey. The new account will have no project authority." : "This username has an account. Choose Sign in with passkey to open your authenticator."); return;
+      const step = start.step as "register" | "authenticate";
+      selected = { username: username.value, step, options: start.options };
+      if (step === "register") {
+        // The confirmation belongs inside the card holding the decision, not in a banner above
+        // it, and the card visibly becomes a different screen while it holds that decision.
+        ceremony = selected;
+        text("signin-hero", "Create a new account"); badge("signin-badge", "New username", "warn");
+        text("login", "Create account with passkey");
+        text("signin-note", "This username is new. Check for typos before confirming, then choose Create account with passkey. The new account will have no project authority."); return;
+      }
     }
-    const selected = ceremony; ceremony = undefined; controller = new AbortController(); show("abort", true); $("abort").removeAttribute("disabled");
+    const attempted = selected; controller = new AbortController(); show("abort", true); $("abort").removeAttribute("disabled");
+    // Set only by the dismissed-or-never-activated retry below, which is the one exit that
+    // deliberately leaves step 1 holding a retained challenge instead of resetting it.
+    let retained = false;
     try {
-      const credential = selected.step === "register" ? await navigator.credentials.create({ publicKey: creationOptions(selected.options), signal: controller.signal }) : await navigator.credentials.get({ publicKey: requestOptions(selected.options), signal: controller.signal });
+      let credential: Credential | null;
+      try {
+        credential = attempted.step === "register" ? await navigator.credentials.create({ publicKey: creationOptions(attempted.options), signal: controller.signal }) : await navigator.credentials.get({ publicKey: requestOptions(attempted.options), signal: controller.signal });
+      } catch (failure) {
+        // NotAllowedError is the browser refusing to open or complete the prompt — a dismissed
+        // sheet, or a user-activation window that expired while the challenge was being
+        // fetched on a slow network. Nothing was sent, so this is not an uncertain outcome:
+        // the challenge for this exact username is kept and the next click opens the prompt
+        // straight from it, with no network round trip before the authenticator appears.
+        // An abort from Cancel passkey prompt, Sign out or pagehide bumps the epoch first and
+        // is deliberately excluded here, so it still resets the card as it always did.
+        if (epoch === generation && attempted.step === "authenticate" && (failure as { name?: unknown } | null)?.name === "NotAllowedError") {
+          ceremony = attempted; retained = true;
+          text("login", "Sign in with passkey");
+          text("signin-note", "Your authenticator prompt did not complete (cancelled or browser activation timed out). No session was started. Choose Sign in with passkey to try again, or edit the username.");
+          announce(""); return;
+        }
+        throw failure;
+      }
       if (epoch !== generation) return;
       if (!credential) { announce("Passkey interaction cancelled. No new session or project permission was confirmed; Continue with passkey starts a fresh challenge."); return; }
-      const response = credentialResponse(credential as PublicKeyCredential, selected.step === "register");
-      const result = object(await publicMutation(selected.step === "register" ? "authSignin:finishSignUpWithUsernamePasskey" : "authSignin:finishSignInWithUsernamePasskey", { response: response as Value, ...(selected.step === "register" ? { username: selected.username } : {}) }));
+      const response = credentialResponse(credential as PublicKeyCredential, attempted.step === "register");
+      const result = object(await publicMutation(attempted.step === "register" ? "authSignin:finishSignUpWithUsernamePasskey" : "authSignin:finishSignInWithUsernamePasskey", { response: response as Value, ...(attempted.step === "register" ? { username: attempted.username } : {}) }));
       if (result.status !== "complete") throw new Error("Verification unavailable");
       const tokens = result.tokens as Parameters<AuthClient["setSession"]>[0];
       if (epoch !== generation) { if ("refreshToken" in tokens) void revokeSession(tokens.refreshToken); return; }
       sessionChange = sessionChange.catch(() => undefined).then(async () => { if (epoch !== generation) { if ("refreshToken" in tokens) await revokeSession(tokens.refreshToken); return; } await auth.setSession(tokens); if (epoch !== generation) await auth.signOut(); });
       await sessionChange; if (epoch !== generation) return; await refresh(epoch);
-    } finally { if (epoch === generation) { controller = undefined; show("abort", false); text("login", "Continue with passkey"); } }
+    } finally { if (epoch === generation) { controller = undefined; show("abort", false); if (!retained) resetSignin(); } }
   }); };
-  $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); text("login", "Continue with passkey"); busy(false); announce("Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
-  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); text("signin-note", "Sign in or create an account with a passkey. No project authority is granted by login."); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
+  // Editing the username retires anything fetched for the previous one immediately: a retained
+  // new-account confirmation or retry challenge belongs to that exact username, and leaving the
+  // card in its changed shape beside a different name would misstate which account is at stake.
+  $("username").oninput = () => { if (!ceremony) return; ceremony = undefined; resetSignin(); };
+  $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); resetSignin(); busy(false); announce("Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
+  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
   $("refresh").onclick = () => { void attempt(epoch => refresh(epoch, true)); };
   // Copying is local and reads only the displayed public identifier, so it stays outside
   // attempt and never claims a server outcome. It copies the exact full ID rather than the
@@ -829,7 +876,7 @@ export async function startConnect(): Promise<void> {
   if (!window.isSecureContext || typeof PublicKeyCredential === "undefined") { announce("Passkeys require a supported secure browser. Open this exact HTTPS page in a browser that supports your authenticator; no sign-in is available here."); busy(true); return; }
   await auth.init();
   if (auth.getSnapshot().isAuthenticated) await attempt(epoch => refresh(epoch));
-  else { announce(""); text("signin-note", "Sign in or create an account with a passkey. No project authority is granted by login."); }
+  else { announce(""); resetSignin(); }
   window.addEventListener("pagehide", () => { generation++; controller?.abort(); auth.dispose(); });
 }
 if (typeof document !== "undefined") void startConnect().catch(() => { announce("Connect is unavailable. Use the exact protected link from your trusted deployment and retry; no permission is confirmed."); });
