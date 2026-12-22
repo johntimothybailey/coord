@@ -12,7 +12,7 @@ class Element {
   textContent = ""; open = false; hidden = false; disabled = false; value = ""; className = ""; type = ""; children: Element[] = [];
   attributes = new Map<string, string>();
   parent?: Element;
-  onclick?: () => void; onchange?: () => void; onsubmit?: (event: { preventDefault(): void }) => void;
+  onclick?: () => void; onchange?: () => void; oninput?: () => void; onsubmit?: (event: { preventDefault(): void }) => void;
   constructor(readonly tag: string) {}
   append(child: Element) { child.parent?.detach(child); child.parent = this; this.children.push(child); if (this.tag === "select" && !this.value) this.value = child.value; }
   detach(child: Element) { const index = this.children.indexOf(child); if (index >= 0) this.children.splice(index, 1); }
@@ -68,6 +68,11 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   const link = { linkId: "link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, selectable: true };
   const connection = { connectionId: "connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
   let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false;
+  // The native prompt is the only step no fixture can perform, so both of its real-world
+  // refusals are armable here: one refusal with an exact DOMException-shaped name (consumed
+  // once, so the retry after it reaches the authenticator), and one prompt held open until
+  // the page's own AbortController cancels it.
+  let nativeFailure: string | null = null, nativeHold = false;
   const copied: string[] = [];
   // Each section is an independent list of pages served by connect:linkPage /
   // connect:connectionPage. identity serves no page and no cursor at all.
@@ -82,7 +87,13 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   install("PublicKeyCredential", class {});
   // Only an opted-in fixture exposes a Clipboard API, so the absent-clipboard path this
   // page must degrade through is the default here.
-  install("navigator", { credentials: { create: async () => { nativeCalls++; return options.nativeNull ? null : credential; }, get: async () => { nativeCalls++; return options.nativeNull ? null : credential; } }, ...(options.clipboard ? { clipboard: { writeText: async (value: string) => { copied.push(value); } } } : {}) });
+  const native = async (request: { signal?: AbortSignal }) => {
+    nativeCalls++;
+    if (nativeFailure) { const name = nativeFailure; nativeFailure = null; throw Object.assign(new Error(name), { name }); }
+    if (nativeHold) return new Promise((_resolve, reject) => { request.signal?.addEventListener("abort", () => reject(Object.assign(new Error("AbortError"), { name: "AbortError" })), { once: true }); });
+    return options.nativeNull ? null : credential;
+  };
+  install("navigator", { credentials: { create: native, get: native }, ...(options.clipboard ? { clipboard: { writeText: async (value: string) => { copied.push(value); } } } : {}) });
   // A lookup for an element this markup does not render is recorded rather than silently
   // returning undefined, so the ID coverage audit can assert the page script never reaches
   // for a control the page does not contain.
@@ -145,7 +156,11 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   };
   await startConnect();
   const submit = async () => { get("signin-form").onsubmit!({ preventDefault() {} }); await until(() => !get("login").disabled); };
-  return { get, visible, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, submit, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
+  // Reaching the signed-in page now costs exactly one click for a username the server reports
+  // as existing and two for a brand-new one, so every test that only needs an account signed
+  // in says so once here instead of hard-coding a click count it does not care about.
+  const signIn = async (username: string) => { get("username").value = username; get("username").oninput!(); await submit(); if (!options.existing) await submit(); };
+  return { get, visible, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, failNative(name: string) { nativeFailure = name; }, holdNative(value: boolean) { nativeHold = value; }, submit, signIn, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
 }
 
 test("Connect routes derive public origins, preserve security headers and version fixed assets without changing approval routes", async () => {
@@ -223,9 +238,15 @@ test("browser confirms account creation, activates exact own link, auto-reviews 
   try {
     f.get("username").value = "new-user"; await f.submit();
     // The new-account confirmation belongs inside the card holding that decision, not in a
-    // banner above it, so the one global status line stays silent and unrendered.
+    // banner above it, so the one global status line stays silent and unrendered. It is also
+    // a visibly different screen — its own hero and amber badge — so pausing here can never
+    // read as the same button pressed twice.
     assert.match(f.get("signin-note").textContent, /username is new/); assert.equal(f.visible("status"), false); assert.equal(f.get("login").textContent, "Create account with passkey"); assert.equal(f.nativeCalls, 0);
+    assert.equal(f.get("signin-hero").textContent, "Create a new account");
+    assert.equal(f.visible("signin-badge"), true); assert.equal(f.get("signin-badge").textContent, "New username");
     await f.submit(); assert.equal(f.get("user-id-full").textContent, "public-user"); assert.equal(f.nativeCalls, 1); assert.equal(f.get("identity").hidden, false);
+    // A completed sign-in leaves step 1 back in its one signed-out shape behind the card.
+    assert.equal(f.get("signin-hero").textContent, "Sign in with a passkey"); assert.equal(f.visible("signin-badge"), false); assert.equal(f.get("login").textContent, "Continue with passkey");
     assert.match(content(f.get("links")), /Agent access source agent/); assert.match(content(f.get("links")), /UTC/); assert.match(content(f.get("links")), /Read this project's status, approved rules/);
     assert.equal(cards(f.get("links"))[0]!.children.find(child => child.tag === "details")!.open, false);
     assert.match(content(f.get("connection-list")), /Registered record — current authority is not confirmed/);
@@ -262,7 +283,7 @@ test("browser confirms account creation, activates exact own link, auto-reviews 
 test("OAuth labels stay text, denial remains separate and authorization codes never enter DOM/storage", async () => {
   const f = await browser("?request=mcp_req_fixture", { existing: true });
   try {
-    f.get("username").value = "existing"; await f.submit(); assert.equal(f.get("login").textContent, "Sign in with passkey"); await f.submit();
+    await f.signIn("existing");
     assert.match(f.get("oauth-details").textContent, /<img src=untrusted>/);
     // The declared client label is the hero, beside the amber pill that marks it unverified.
     assert.equal(f.get("oauth-hero").textContent, "Allow <img src=untrusted> declared client?");
@@ -294,7 +315,7 @@ test("a late sign-in result after cancellation cannot restore local identity or 
 test("pending cancellation and expired readback never offer project authorization", async () => {
   const f = await browser("?handoff=" + "b".repeat(64));
   try {
-    f.get("username").value = "cancel-attempt"; await f.submit(); await f.submit();
+    await f.signIn("cancel-attempt");
     f.get("cancel").onclick!(); await until(() => f.get("handoff-note").textContent.includes("cancelled"));
     for (const id of ["review", "complete", "cancel", "cancel-zone", "project-choice", "project-label", "project-row"]) assert.equal(f.get(id).hidden, true, id);
     // This link stays dead, but only this attempt ended, so the card sends the human back to
@@ -312,10 +333,156 @@ test("pending cancellation and expired readback never offer project authorizatio
 test("a null native passkey result reports cancellation and a retry starts a fresh challenge", async () => {
   const f = await browser("", { nativeNull: true });
   try {
-    f.get("username").value = "native-cancel"; await f.submit(); await f.submit();
+    await f.signIn("native-cancel");
     assert.match(f.get("status").textContent, /Passkey interaction cancelled/);
     assert.equal(f.calls.some(call => call.path.includes(":finishSign")), false); assert.equal(f.storage.length, 0);
     await f.submit(); assert.equal(f.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey").length, 2);
+  } finally { f.restore(); }
+});
+
+// The double-click regression this change exists to remove: an account that already exists
+// has nothing for the human to confirm, so pressing Continue with passkey once had to leave
+// the page signed in. Pausing on a second, identically-shaped click taught people that the
+// first one does nothing — and that is exactly the habit that makes a real new-account
+// confirmation get clicked through.
+test("one click signs an existing username in: start, native prompt and finish all run from the same submit", async () => {
+  const f = await browser("", { existing: true });
+  try {
+    f.get("username").value = "existing-one-click"; await f.submit();
+    assert.deepEqual(f.calls.map(call => call.path).filter(path => path.startsWith("authSignin:")), ["authSignin:startSignInWithUsernamePasskey", "authSignin:finishSignInWithUsernamePasskey"], "one submit reaches the finish mutation");
+    assert.equal(f.calls.find(call => call.path === "authSignin:startSignInWithUsernamePasskey")?.args.username, "existing-one-click");
+    assert.equal(f.nativeCalls, 1, "the authenticator opened exactly once");
+    assert.equal(f.get("identity").hidden, false); assert.equal(f.get("user-id-full").textContent, "public-user");
+    // No second click existed to make, and step 1 is both hidden and back in its one shape.
+    assert.equal(f.visible("signin"), false); assert.equal(f.visible("abort"), false);
+    assert.equal(f.get("login").textContent, "Continue with passkey");
+    assert.equal(f.get("signin-hero").textContent, "Sign in with a passkey"); assert.equal(f.visible("signin-badge"), false);
+    assert.equal(f.calls.some(call => call.path === "authSignin:finishSignUpWithUsernamePasskey"), false, "an existing account is never registered");
+  } finally { f.restore(); }
+});
+
+// The slow-network cost of opening the prompt inside the same click: the browser can refuse
+// with NotAllowedError because its user-activation window expired while the challenge was
+// being fetched, or because the human dismissed the sheet. Nothing was sent, so this is not
+// an uncertain outcome and must not be reported as one — and the retry must not pay for a
+// second round trip before the authenticator appears.
+test("a refused authenticator prompt starts no session, keeps the fetched challenge and retries it without a second start", async () => {
+  const f = await browser("", { existing: true });
+  try {
+    f.failNative("NotAllowedError");
+    f.get("username").value = "slow-activation"; await f.submit();
+    assert.equal(f.nativeCalls, 1);
+    assert.equal(f.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey").length, 1);
+    // No session, no identity, nothing stored, and no claim that something might have landed.
+    assert.equal(f.calls.some(call => call.path.includes(":finishSign")), false);
+    assert.equal(f.storage.length, 0); assert.equal(f.get("identity").hidden, true); assert.equal(f.visible("signin"), true);
+    assert.doesNotMatch(f.get("status").textContent, /uncertain/);
+    assert.match(f.get("signin-note").textContent, /No session was started/);
+    assert.match(f.get("signin-note").textContent, /Choose Sign in with passkey to try again, or edit the username/);
+    assert.equal(f.get("login").textContent, "Sign in with passkey");
+    // A refused prompt is not a new account, so the amber confirmation chrome stays away.
+    assert.equal(f.visible("signin-badge"), false); assert.equal(f.get("signin-hero").textContent, "Sign in with a passkey");
+    assert.equal(f.visible("abort"), false);
+    // The retry spends the retained challenge directly: the authenticator opens again with no
+    // second authSignin:startSignInWithUsernamePasskey ahead of it.
+    await f.submit();
+    assert.equal(f.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey").length, 1, "the retained challenge is reused, not refetched");
+    assert.equal(f.nativeCalls, 2);
+    assert.equal(f.get("user-id-full").textContent, "public-user"); assert.equal(f.get("identity").hidden, false);
+    assert.equal(f.get("login").textContent, "Continue with passkey");
+    assert.match(f.get("signin-note").textContent, /No project authority is granted by login/);
+  } finally { f.restore(); }
+});
+
+// A retained challenge belongs to one exact username. Editing the field is the human saying
+// it is the wrong one, so the retained ceremony must go with it rather than be spent on a
+// name it was never fetched for.
+test("editing the username retires a retained challenge and the next submit starts a fresh one", async () => {
+  const retry = await browser("", { existing: true });
+  try {
+    retry.failNative("NotAllowedError");
+    retry.get("username").value = "mistyped-existing"; await retry.submit();
+    assert.equal(retry.get("login").textContent, "Sign in with passkey");
+    retry.get("username").value = "corrected-existing"; retry.get("username").oninput!();
+    assert.equal(retry.get("login").textContent, "Continue with passkey");
+    assert.equal(retry.get("signin-hero").textContent, "Sign in with a passkey"); assert.equal(retry.visible("signin-badge"), false);
+    assert.match(retry.get("signin-note").textContent, /No project authority is granted by login/);
+    await retry.submit();
+    const starts = retry.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey");
+    assert.equal(starts.length, 2, "the edited username gets its own challenge");
+    assert.deepEqual(starts.map(call => call.args.username), ["mistyped-existing", "corrected-existing"]);
+    assert.equal(retry.calls.find(call => call.path === "authSignin:finishSignInWithUsernamePasskey")?.args.username, undefined);
+    assert.equal(retry.get("user-id-full").textContent, "public-user");
+  } finally { retry.restore(); }
+  const fresh = await browser("");
+  try {
+    fresh.get("username").value = "mistyped-new"; await fresh.submit();
+    assert.equal(fresh.get("signin-hero").textContent, "Create a new account"); assert.equal(fresh.visible("signin-badge"), true);
+    fresh.get("username").value = "corrected-new"; fresh.get("username").oninput!();
+    assert.equal(fresh.get("signin-hero").textContent, "Sign in with a passkey"); assert.equal(fresh.visible("signin-badge"), false);
+    assert.equal(fresh.get("login").textContent, "Continue with passkey");
+    // The corrected username is asked about from scratch, and no account is created by the
+    // edit itself: the new-username confirmation simply opens again for the new name.
+    await fresh.submit();
+    assert.deepEqual(fresh.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey").map(call => call.args.username), ["mistyped-new", "corrected-new"]);
+    assert.equal(fresh.nativeCalls, 0, "no authenticator was opened for either username");
+    assert.equal(fresh.calls.some(call => call.path.includes(":finishSign")), false);
+    assert.equal(fresh.get("signin-hero").textContent, "Create a new account"); assert.equal(fresh.get("login").textContent, "Create account with passkey");
+  } finally { fresh.restore(); }
+});
+
+// A brand-new username is the one case that still pauses, and it must pause as a visibly
+// different screen rather than as the same button a second time.
+test("a brand-new username pauses on a distinct confirmation screen and creates nothing until a second explicit click", async () => {
+  const f = await browser("");
+  try {
+    f.get("username").value = "typo-candidate"; await f.submit();
+    assert.equal(f.get("signin-hero").textContent, "Create a new account");
+    assert.equal(f.visible("signin-badge"), true); assert.equal(f.get("signin-badge").textContent, "New username");
+    assert.equal(f.get("signin-badge").className, "badge badge-warn");
+    assert.equal(f.get("login").textContent, "Create account with passkey");
+    assert.match(f.get("signin-note").textContent, /Check for typos before confirming/);
+    assert.match(f.get("signin-note").textContent, /no project authority/);
+    // Nothing has been created: no authenticator, no registration, no session.
+    assert.equal(f.nativeCalls, 0, "navigator.credentials.create was not reached");
+    assert.equal(f.calls.some(call => call.path.includes(":finishSign")), false);
+    assert.equal(f.storage.length, 0); assert.equal(f.get("identity").hidden, true);
+    assert.equal(f.visible("abort"), false);
+    // Only the second explicit click registers, and it registers the confirmed username.
+    await f.submit();
+    assert.equal(f.nativeCalls, 1);
+    assert.equal(f.calls.find(call => call.path === "authSignin:finishSignUpWithUsernamePasskey")?.args.username, "typo-candidate");
+    assert.equal(f.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey").length, 1);
+    assert.equal(f.get("identity").hidden, false);
+  } finally { f.restore(); }
+});
+
+// Cancel passkey prompt now lands while the prompt opened by the very first click is still on
+// screen, so it must still abort that exact native call, retire the challenge and leave step 1
+// in its one signed-out shape.
+test("Cancel passkey prompt aborts the native call the first click opened and resets step 1", async () => {
+  const f = await browser("", { existing: true });
+  try {
+    f.holdNative(true);
+    f.get("username").value = "held-prompt"; f.get("username").oninput!();
+    f.get("signin-form").onsubmit!({ preventDefault() {} });
+    await until(() => f.nativeCalls === 1);
+    // While the authenticator is open, only Cancel passkey prompt and Sign out stay live.
+    assert.equal(f.visible("abort"), true); assert.equal(f.get("abort").disabled, false);
+    assert.equal(f.get("signout").disabled, false); assert.equal(f.get("login").disabled, true);
+    f.get("abort").onclick!();
+    await until(() => !f.get("login").disabled);
+    assert.match(f.get("status").textContent, /Passkey interaction cancelled locally/);
+    assert.equal(f.visible("abort"), false);
+    assert.equal(f.get("login").textContent, "Continue with passkey");
+    assert.equal(f.get("signin-hero").textContent, "Sign in with a passkey"); assert.equal(f.visible("signin-badge"), false);
+    assert.equal(f.calls.some(call => call.path.includes(":finishSign")), false);
+    assert.equal(f.storage.length, 0); assert.equal(f.get("identity").hidden, true); assert.equal(f.visible("signin"), true);
+    // The aborted challenge is gone, so the next click fetches its own and signs in.
+    f.holdNative(false);
+    await f.submit();
+    assert.equal(f.calls.filter(call => call.path === "authSignin:startSignInWithUsernamePasskey").length, 2);
+    assert.equal(f.get("user-id-full").textContent, "public-user");
   } finally { f.restore(); }
 });
 
@@ -329,10 +496,10 @@ test("a stale automatic review cannot overwrite or authorize a newer selection",
   const first = activeRow("race-first"), second = { ...activeRow("race-second"), generation: 3 };
   const f = await browser("?handoff=" + "c".repeat(64), { existing: true, listing: { links: [[first, second]] }, review: args => new Promise(resolve => { pending.push({ args, resolve }); }) });
   try {
-    f.get("username").value = "selection-race"; await f.submit();
-    // The second submit is not awaited: the automatic review it starts is deliberately left
-    // in flight, which is the only way the superseded answer can be made to land late.
-    f.get("signin-form").onsubmit!({ preventDefault() {} });
+    // This submit is not awaited: signing in to an existing account is one click, and the
+    // automatic review that click starts is deliberately left in flight, which is the only
+    // way the superseded answer can be made to land late.
+    f.get("username").value = "selection-race"; f.get("signin-form").onsubmit!({ preventDefault() {} });
     await until(() => pending.length === 1);
     // Two selectable links, so the selector really is rendered and the first review is for it.
     assert.equal(f.visible("project-row"), true); assert.equal(f.get("project-choice").children.length, 2);
@@ -362,7 +529,7 @@ test("a stale automatic review cannot overwrite or authorize a newer selection",
 test("a review whose tuple names another link withholds Authorize and offers Retry review", async () => {
   const f = await browser("?handoff=" + "c".repeat(64), { existing: true, listing: { links: [[activeRow("asked-link")]] }, review: async () => ({ state: "pending", review: { linkId: "other-link", generation: 9, projectId: "other-project" }, digest: "e".repeat(64) }) });
   try {
-    f.get("username").value = "mismatched-review"; await f.submit(); await f.submit();
+    await f.signIn("mismatched-review");
     await until(() => !f.get("review").hidden);
     assert.equal(f.get("complete").hidden, true, "a mismatched tuple never enables Authorize");
     assert.match(f.get("review-error").textContent, /did not match the project link selected here/);
@@ -378,7 +545,7 @@ test("a failed automatic review withholds Authorize, explains itself and recover
   let fail = true;
   const f = await browser("?handoff=" + "c".repeat(64), { existing: true, listing: { links: [[activeRow("retry-link")]] }, review: async args => { if (fail) throw new Error("Synthetic review failure"); return { state: "pending", review: { linkId: String(args.linkId), generation: Number(args.generation), projectId: "project", backendId: "backend", sourceCredentialId: "agent", scopes: ["coord:read"], absoluteExpiresAt: Date.now() + 600_000 }, digest: "f".repeat(64) }; } });
   try {
-    f.get("username").value = "review-failure"; await f.submit(); await f.submit();
+    await f.signIn("review-failure");
     await until(() => !f.get("review").hidden);
     assert.equal(f.get("complete").hidden, true, "a failed review never enables Authorize");
     assert.equal(f.visible("review-error"), true);
@@ -416,7 +583,7 @@ test("paged listings offer Show more only with a live cursor, append the next pa
   const stale = { ...active, linkId: "stale-link", generation: 1, selectable: false };
   const f = await browser("", { listing: { links: [[active], [stale]], connections: [[current], [expired, revoked]] } });
   try {
-    f.get("username").value = "paged"; await f.submit(); await f.submit();
+    await f.signIn("paged");
     assert(control(f.get("links"), "Show more project links"), "a live link cursor offers Show more");
     assert(control(f.get("connection-list"), "Show more connections"), "a live connection cursor offers Show more");
     assert.equal(cards(f.get("connection-list")).length, 1);
@@ -460,7 +627,7 @@ test("an unselectable link names its exact recorded reason and keeps the activat
   ];
   const f = await browser("", { listing: { links: [rows] } });
   try {
-    f.get("username").value = "reasons"; await f.submit(); await f.submit();
+    await f.signIn("reasons");
     const listed = cards(f.get("links"));
     assert.deepEqual(listed.map(card => selector(card, "linkId")), rows.map(row => row.linkId));
     // No reason offers an action, a project selector or an Activate focus card; only the
@@ -495,7 +662,7 @@ test("a link reason this page does not recognize keeps the original catch-all wo
   const hostile = { linkId: "odd-link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: true, inForce: false, revoked: false, expired: false, selectable: false, reason: "mystery\u0000reason\u200bzz" };
   const f = await browser("", { listing: { links: [[hostile]] } });
   try {
-    f.get("username").value = "unknown-reason"; await f.submit(); await f.submit();
+    await f.signIn("unknown-reason");
     const card = cards(f.get("links"))[0]!;
     assert.deepEqual(badgeOf(card)[0], "Unavailable / superseded");
     assert.match(noteOf(card).textContent, /its current authority is not confirmed here/);
@@ -516,7 +683,7 @@ test("a failed listing page clears only its own section and offers a reload that
   const next = { connectionId: "connection-two", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
   const f = await browser("", { listing: { connections: [[first], [next]] } });
   try {
-    f.get("username").value = "failing"; await f.submit(); await f.submit();
+    await f.signIn("failing");
     assert.equal(cards(f.get("connection-list")).length, 1);
     f.setFailPage("connections");
     control(f.get("connection-list"), "Show more connections")!.onclick!();
@@ -541,7 +708,7 @@ test("a failed listing page clears only its own section and offers a reload that
 test("an unreadable link listing leaves connections listed and Disconnect reachable", async () => {
   const f = await browser("", { listing: { malformed: "links" } });
   try {
-    f.get("username").value = "degraded"; await f.submit(); await f.submit();
+    await f.signIn("degraded");
     assert.equal(cards(f.get("links")).length, 0);
     assert.match(f.get("link-note").textContent, /The project link listing is unavailable or incomplete/);
     assert.match(f.get("link-note").textContent, /No project permission is confirmed/);
@@ -556,7 +723,7 @@ test("an unreadable connection listing leaves the project links listed and selec
   // The symmetric case: a malformed connections listing must not disable the links section.
   const f = await browser("", { listing: { malformed: "connections" } });
   try {
-    f.get("username").value = "degraded-connections"; await f.submit(); await f.submit();
+    await f.signIn("degraded-connections");
     assert.equal(cards(f.get("connection-list")).length, 0);
     assert.match(content(f.get("connection-list")), /The connection listing is unavailable or incomplete/);
     assert.match(content(f.get("connection-list")), /listing failure alone neither performs nor undoes a disconnect/);
@@ -577,7 +744,7 @@ test("a successful disconnect whose reload leaves a live cursor names Show more 
   const later = { connectionId: "connection-page-two", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
   const f = await browser("", { listing: { connections: [[target], [later]] } });
   try {
-    f.get("username").value = "disconnecting-paged"; await f.submit(); await f.submit();
+    await f.signIn("disconnecting-paged");
     control(f.get("connection-list"), "Disconnect this exact connection")!.onclick!();
     await until(() => /revoked tombstone/.test(f.get("status").textContent));
     const status = f.get("status").textContent;
@@ -598,7 +765,7 @@ test("a successful disconnect whose reload leaves a live cursor names Show more 
 test("a successful disconnect whose reload exhausts the listing states the complete set is shown", async () => {
   const f = await browser("");
   try {
-    f.get("username").value = "disconnecting-single"; await f.submit(); await f.submit();
+    await f.signIn("disconnecting-single");
     control(f.get("connection-list"), "Disconnect this exact connection")!.onclick!();
     await until(() => /revoked tombstone/.test(f.get("status").textContent));
     const status = f.get("status").textContent;
@@ -622,7 +789,7 @@ test("a confirmed disconnect whose reload fails reports both outcomes separately
   const listing: { connections?: Row[][]; malformed?: Section } = { connections: [[target]] };
   const f = await browser("", { listing });
   try {
-    f.get("username").value = "disconnect-stale"; await f.submit(); await f.submit();
+    await f.signIn("disconnect-stale");
     assert.equal(cards(f.get("connection-list")).length, 1);
     listing.malformed = "connections";
     control(f.get("connection-list"), "Disconnect this exact connection")!.onclick!();
@@ -652,7 +819,7 @@ test("an expired unrevoked connection keeps Disconnect for credential cleanup wh
   const revoked = { connectionId: "connection-revoked", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: true, expired: false };
   const f = await browser("", { listing: { connections: [[expired, revoked]] } });
   try {
-    f.get("username").value = "expired-unrevoked"; await f.submit(); await f.submit();
+    await f.signIn("expired-unrevoked");
     const [expiredCard, revokedCard] = cards(f.get("connection-list")) as [Element, Element];
     assert.deepEqual([expiredCard, revokedCard].map(card => selector(card, "connectionId")), [expired.connectionId, revoked.connectionId]);
     assert.deepEqual(badgeOf(expiredCard), ["Coord access expired"]);
@@ -679,7 +846,7 @@ test("listed link rows that are not selectable never claim that no project link 
   const unusable = { linkId: "unusable-link", generation: 3, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() - 1_000, expiresAt: Date.now() + 600_000, active: false, selectable: false };
   const listed = await browser("", { listing: { links: [[unusable]] } });
   try {
-    listed.get("username").value = "none-selectable"; await listed.submit(); await listed.submit();
+    await listed.signIn("none-selectable");
     assert.equal(cards(listed.get("links")).length, 1, "the exact record is still listed");
     assert.match(listed.get("link-note").textContent, /listed, but none is currently selectable/);
     assert.doesNotMatch(listed.get("link-note").textContent, /No project link exists/);
@@ -692,7 +859,7 @@ test("listed link rows that are not selectable never claim that no project link 
   // "No project link exists" stays reserved for an account with no link row at all.
   const empty = await browser("", { listing: { links: [[]] } });
   try {
-    empty.get("username").value = "no-links"; await empty.submit(); await empty.submit();
+    await empty.signIn("no-links");
     assert.equal(cards(empty.get("links")).length, 0);
     assert.match(empty.get("link-note").textContent, /No project link exists/);
   } finally { empty.restore(); }
@@ -734,6 +901,17 @@ test("the page keeps every numbered Connect step that host chat guidance names a
   assert.match(connectHtml, /<button id="return-client" type="button" class="btn btn-primary" hidden>Return to requesting client<\/button>/);
   // The single-line whisper footer replaces the old paragraph, and still names the notices.
   assert.match(connectHtml, /<footer>Private keys stay in your authenticator · Closing sends no approval · <a href="\/connect\/third-party-notices\.txt">Third-party notices<\/a><\/footer>/);
+  // That footer already states the closing-page boundary, and it sits directly below the
+  // sign-in card, so step 1's own whisper must not repeat it: the whisper keeps only the
+  // claim the footer does not make, which is that login passkeys are a separate credential.
+  assert.ok(connectHtml.includes('<p class="boundary-whisper">Login passkeys are separate from rule-approval passkeys</p>'));
+  assert.equal(connectHtml.includes("Closing this page sends no approval or cancellation"), false, "the closing-page line is stated once, in the footer");
+  assert.equal((connectHtml.match(/Closing/g) ?? []).length, 1, "exactly one closing-page claim is rendered");
+  // Step 1's two shapes are built from its own hero and one amber badge in its card header,
+  // so the brand-new-username confirmation is a visibly different screen rather than the
+  // same button offered twice. The badge ships hidden: the default state is plain sign-in.
+  assert.ok(connectHtml.includes('<p id="signin-hero" class="hero">Sign in with a passkey</p>'));
+  assert.ok(connectHtml.includes('<span id="signin-badge" class="badge badge-warn" hidden>New username</span>'));
   // Workflow first: the account strip, the one status line and the idle step line precede the
   // focus cards, and both listings come last so an open approval is never pushed below the fold.
   const order = (id: string) => { const index = connectHtml.indexOf(`id="${id}"`); assert.notEqual(index, -1, id); return index; };
@@ -756,7 +934,7 @@ test("the Account popover is the only identity chrome and holds the exact ID wit
 test("Copy ID copies the exact full identifier and degrades where no clipboard exists", async () => {
   const absent = await browser();
   try {
-    absent.get("username").value = "no-clipboard"; await absent.submit(); await absent.submit();
+    await absent.signIn("no-clipboard");
     assert.match(absent.get("step-progress").textContent, /No agent request or handoff is open/);
     assert.equal(absent.get("copy-note").hidden, true, "an empty advisory line reserves no space");
     absent.get("copy-user-id").onclick!(); await until(() => !!absent.get("copy-note").textContent);
@@ -769,7 +947,7 @@ test("Copy ID copies the exact full identifier and degrades where no clipboard e
   const long = "n1725zcjtab32x7n4z97twcdns8kemrf";
   const present = await browser("", { clipboard: true, userId: long });
   try {
-    present.get("username").value = "with-clipboard"; await present.submit(); await present.submit();
+    await present.signIn("with-clipboard");
     assert.equal(present.get("user-id-full").textContent, long);
     assert.equal(present.get("user-id").textContent, "n1725zcj…8kemrf");
     present.get("copy-user-id").onclick!(); await until(() => present.copied.length === 1);
@@ -783,7 +961,7 @@ test("Copy ID copies the exact full identifier and degrades where no clipboard e
 test("an OAuth decision is restated in #oauth-summary and numbers the login-exit and chat steps", async () => {
   const f = await browser("?request=mcp_req_fixture", { existing: true });
   try {
-    f.get("username").value = "approving"; await f.submit(); await f.submit();
+    await f.signIn("approving");
     // The card itself states the boundary in one static line; only a real problem adds a
     // warning, and a pending link that still needs activating is exactly that.
     assert.ok(connectHtml.includes("Signs this client into your Coord account. No project is bound yet — you’ll bind a project in step 4."));
@@ -822,7 +1000,7 @@ test("an OAuth decision is restated in #oauth-summary and numbers the login-exit
 test("an OAuth request for an account with no selectable link warns inline before approval", async () => {
   const f = await browser("?request=mcp_req_fixture", { existing: true, listing: { links: [[]] } });
   try {
-    f.get("username").value = "other-account"; await f.submit(); await f.submit();
+    await f.signIn("other-account");
     const note = f.get("oauth-note").textContent;
     assert.match(note, /Application user ID public-user has no selectable project link/);
     assert.match(note, /Choose Copy ID in the account menu above to compare this exact Application user ID/);
@@ -842,7 +1020,7 @@ test("an OAuth request for an account with no selectable link warns inline befor
 test("the pending handoff note names the exact next click for each link availability", async () => {
   const f = await browser("?handoff=" + "d".repeat(64));
   try {
-    f.get("username").value = "pending-link"; await f.submit(); await f.submit();
+    await f.signIn("pending-link");
     assert.match(f.get("handoff-note").textContent, /not active yet. Choose Activate this project link under 2. Project links/);
     assert.equal(f.get("complete").hidden, true, "an inactive link leaves nothing to authorize");
     control(f.get("links"), "Activate this project link")!.onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
@@ -856,7 +1034,7 @@ test("the pending handoff note names the exact next click for each link availabi
   } finally { f.restore(); }
   const none = await browser("?handoff=" + "d".repeat(64), { listing: { links: [[]] } });
   try {
-    none.get("username").value = "no-link"; await none.submit(); await none.submit();
+    await none.signIn("no-link");
     const note = none.get("handoff-note").textContent;
     assert.match(note, /Application user ID public-user has no selectable project link, so there is nothing to authorize here yet/);
     assert.match(note, /Install and activate an owner link plan for this exact ID/);
@@ -868,7 +1046,7 @@ test("the pending handoff note names the exact next click for each link availabi
 test("disconnecting this tab's own handoff connection clears the stale Connected note without failing the page", async () => {
   const f = await browser("?handoff=" + "e".repeat(64));
   try {
-    f.get("username").value = "self-disconnect"; await f.submit(); await f.submit();
+    await f.signIn("self-disconnect");
     f.setState("connected"); f.get("refresh").onclick!(); await until(() => f.get("handoff-note").textContent.startsWith("Connected:"));
     // From here connect:status refuses this handoff, exactly as the backend does once
     // currentConnection refuses the revoked row the handoff is bound to.
@@ -900,7 +1078,7 @@ test("an unrelated disconnect while a reviewed binding is open keeps that review
   const active = { linkId: "bindable-link", generation: 4, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: true, selectable: true };
   const f = await browser("?handoff=" + "f".repeat(64), { existing: true, listing: { links: [[active]], connections: [[other]] } });
   try {
-    f.get("username").value = "review-then-unrelated-disconnect"; await f.submit(); await f.submit();
+    await f.signIn("review-then-unrelated-disconnect");
     await until(() => !f.get("complete").hidden);
     const note = f.get("handoff-note").textContent, mark = f.get("handoff-badge").textContent, hero = f.get("handoff-hero").textContent;
     const reviews = f.calls.filter(call => call.path === "connect:review").length;
@@ -926,7 +1104,7 @@ const activeRow = (linkId: string) => ({ linkId, generation: 2, backendId: "back
 test("Show more project links rewrites the open OAuth and handoff notes once a project becomes selectable", async () => {
   const f = await browser("?handoff=" + "1".repeat(64) + "&request=mcp_req_fixture", { existing: true, listing: { links: [[], [activeRow("late-link")]] } });
   try {
-    f.get("username").value = "late-link"; await f.submit(); await f.submit();
+    await f.signIn("late-link");
     assert.match(f.get("handoff-note").textContent, /has no selectable project link, so there is nothing to authorize here yet/);
     assert.match(f.get("handoff-note").textContent, /More project link pages are unread/);
     assert.match(f.get("oauth-note").textContent, /has no selectable project link, so step 4 would have nothing to bind/);
@@ -960,7 +1138,7 @@ test("Show more project links rewrites the open OAuth and handoff notes once a p
 test("a failed link page withdraws the project controls and never leaves a note naming them", async () => {
   const f = await browser("?handoff=" + "2".repeat(64) + "&request=mcp_req_fixture", { existing: true, listing: { links: [[activeRow("first-link")], [activeRow("second-link")]] } });
   try {
-    f.get("username").value = "cleared-links"; await f.submit(); await f.submit();
+    await f.signIn("cleared-links");
     await until(() => !f.get("complete").hidden);
     // Two selectable links across the two pages, but only page one is read, so exactly one is
     // selectable here and the selector stays out of the way.
@@ -999,7 +1177,7 @@ test("a failed link page withdraws the project controls and never leaves a note 
 test("the idle step line and each card describe what that selector's own read reported, not what the URL supplied", async () => {
   const absent = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "absent" });
   try {
-    absent.get("username").value = "request-absent"; await absent.submit(); await absent.submit();
+    await absent.signIn("request-absent");
     assert.match(absent.get("step-progress").textContent, /unavailable or expired, so step 3 cannot be completed here/);
     assert.doesNotMatch(absent.get("step-progress").textContent, /decide it in step 3 below/);
     assert.equal(absent.get("oauth-badge").textContent, "Unavailable or expired");
@@ -1010,7 +1188,7 @@ test("the idle step line and each card describe what that selector's own read re
   } finally { absent.restore(); }
   const settled = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "expired" });
   try {
-    settled.get("username").value = "request-expired"; await settled.submit(); await settled.submit();
+    await settled.signIn("request-expired");
     assert.match(settled.get("step-progress").textContent, /no longer pending — it reports expired — so step 3 cannot be allowed or denied here/);
     assert.doesNotMatch(settled.get("step-progress").textContent, /decide it in step 3 below/);
     assert.equal(settled.get("oauth-hero").textContent, "This agent login request is already expired");
@@ -1019,7 +1197,7 @@ test("the idle step line and each card describe what that selector's own read re
     const f = await browser("?handoff=" + "3".repeat(64), { existing: true });
     try {
       f.setState(terminal);
-      f.get("username").value = "handoff-" + terminal; await f.submit(); await f.submit();
+      await f.signIn("handoff-" + terminal);
       assert.match(f.get("step-progress").textContent, /The project handoff on this page is no longer available, so step 4 cannot be completed with it/, terminal);
       assert.doesNotMatch(f.get("step-progress").textContent, /complete it in step 4 below/, terminal);
       // One calm card states the outcome and nothing above or below it repeats or pads it.
@@ -1038,7 +1216,7 @@ test("the idle step line and each card describe what that selector's own read re
   const awaiting = await browser("?handoff=" + "4".repeat(64), { existing: true });
   try {
     awaiting.setState("authorized_awaiting_host");
-    awaiting.get("username").value = "handoff-awaiting"; await awaiting.submit(); await awaiting.submit();
+    await awaiting.signIn("handoff-awaiting");
     assert.match(awaiting.get("step-progress").textContent, /Step 4 is authorized on this page and is waiting for your host/);
     assert.equal(awaiting.get("handoff-hero").textContent, "Project authorized — awaiting your host");
     assert.match(awaiting.get("handoff-note").textContent, /ask "Finish connecting Coord again, then show its current project status\."/);
@@ -1053,7 +1231,7 @@ test("the idle step line and each card describe what that selector's own read re
   // to requesting client is rendered, no listing read may replace that note.
   const decided = await browser("?request=mcp_req_fixture", { existing: true, listing: { links: [[activeRow("decided-first")], [activeRow("decided-second")]] } });
   try {
-    decided.get("username").value = "request-decided"; await decided.submit(); await decided.submit();
+    await decided.signIn("request-decided");
     assert.match(decided.get("step-progress").textContent, /decide it in step 3 below/);
     decided.get("oauth-deny").onclick!(); await until(() => !decided.get("return-client").hidden);
     assert.match(decided.get("step-progress").textContent, /no longer pending — it reports denied/);
@@ -1074,7 +1252,7 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
   const handoff = (digit: string) => digit.repeat(64);
   const reviewed = await browser("?handoff=" + handoff("5"), { existing: true, listing: { links: [[activeRow("reviewed-link")], [activeRow("appended-link")]] } });
   try {
-    reviewed.get("username").value = "reviewed-then-page"; await reviewed.submit(); await reviewed.submit();
+    await reviewed.signIn("reviewed-then-page");
     await until(() => !reviewed.get("complete").hidden);
     const note = reviewed.get("handoff-note").textContent;
     assert.match(note, /This exact connection is displayed below/);
@@ -1095,7 +1273,7 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
   } finally { reviewed.restore(); }
   const authorized = await browser("?handoff=" + handoff("6"), { existing: true, listing: { links: [[activeRow("bound-link")], [activeRow("later-link")]] } });
   try {
-    authorized.get("username").value = "authorized-then-page"; await authorized.submit(); await authorized.submit();
+    await authorized.signIn("authorized-then-page");
     await until(() => !authorized.get("complete").hidden);
     authorized.get("complete").onclick!(); await until(() => authorized.get("handoff-note").textContent.includes("awaiting the host"));
     const note = authorized.get("handoff-note").textContent;
@@ -1118,7 +1296,7 @@ test("a later link page keeps a reviewed binding and a confirmed authorization i
   // as they already are in record fields and now in every badge.
   const hostile = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "exp\u0000ir\u2028ed" });
   try {
-    hostile.get("username").value = "hostile-status"; await hostile.submit(); await hostile.submit();
+    await hostile.signIn("hostile-status");
     assert.match(hostile.get("oauth-note").textContent, /already exp\\u0000ir\\u2028ed, so there is nothing to allow or deny here/);
     assert.match(hostile.get("step-progress").textContent, /it reports exp\\u0000ir\\u2028ed —/);
     assert.equal(hostile.get("oauth-badge").textContent, "Already exp\\u0000ir\\u2028ed");
@@ -1134,7 +1312,7 @@ test("a hostile declared client name is neutralized in the hero and still marked
   // question being asked, and the amber unverified pill must still be beside it.
   const f = await browser("?request=mcp_req_fixture", { existing: true, authRequest: "pending" });
   try {
-    f.get("username").value = "hostile-client"; await f.submit(); await f.submit();
+    await f.signIn("hostile-client");
     assert.equal(f.get("oauth-hero").textContent, "Allow <img src=untrusted> declared client?");
     assert.doesNotMatch(f.get("oauth-hero").textContent, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
     assert.equal(f.visible("oauth-unverified"), true);
@@ -1144,7 +1322,7 @@ test("a hostile declared client name is neutralized in the hero and still marked
   // Separators and control characters inside the label itself cannot break the question.
   const split = await browser("?request=mcp_req_fixture", { existing: true, clientName: "ev\u2028il\u0000 client" });
   try {
-    split.get("username").value = "split-client"; await split.submit(); await split.submit();
+    await split.signIn("split-client");
     assert.equal(split.get("oauth-hero").textContent, "Allow ev\\u2028il\\u0000 client?");
     assert.doesNotMatch(split.get("oauth-hero").textContent, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
     assert.match(content(split.get("oauth-summary")), /ev\\u2028il\\u0000 client/);
@@ -1153,7 +1331,7 @@ test("a hostile declared client name is neutralized in the hero and still marked
   // With no label at all the hero falls back to a question that claims no identity.
   const unnamed = await browser("?request=mcp_req_fixture", { existing: true, clientName: "" });
   try {
-    unnamed.get("username").value = "unnamed-client"; await unnamed.submit(); await unnamed.submit();
+    await unnamed.signIn("unnamed-client");
     assert.equal(unnamed.get("oauth-hero").textContent, "Allow agent login?");
     assert.equal(unnamed.visible("oauth-unverified"), false, "no declared label, no unverified-label pill");
     assert.match(content(unnamed.get("oauth-summary")), /No client label supplied/);
@@ -1167,7 +1345,7 @@ test("the inline Copy ID beside the onboarding instruction copies the same exact
   const id = "n1725zcjtab32x7n4z97twcdns8kemrf";
   const f = await browser("", { clipboard: true, userId: id, listing: { links: [[]] } });
   try {
-    f.get("username").value = "onboarding"; await f.submit(); await f.submit();
+    await f.signIn("onboarding");
     assert.equal(f.visible("copy-user-id-inline"), true, "the onboarding control is actually on screen");
     assert.match(f.get("link-note").textContent, /No project link exists/);
     f.get("copy-user-id-inline").onclick!(); await until(() => f.copied.length === 1);
@@ -1178,7 +1356,7 @@ test("the inline Copy ID beside the onboarding instruction copies the same exact
   // Once a link is selectable the inline control retires; the account menu still holds it.
   const linked = await browser("", { clipboard: true, userId: id, listing: { links: [[activeRow("onboarded-link")]] } });
   try {
-    linked.get("username").value = "onboarded"; await linked.submit(); await linked.submit();
+    await linked.signIn("onboarded");
     assert.equal(linked.get("copy-user-id-inline").hidden, true);
     linked.get("copy-user-id").onclick!(); await until(() => linked.copied.length === 1);
     assert.deepEqual(linked.copied, [id]);
@@ -1192,7 +1370,7 @@ test("line and paragraph separators are escaped in sentences and in exact record
   const hostile = { linkId: "sep\u2028link", generation: 7, backendId: "back\u2029end", projectId: "pro\u2028ject", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, selectable: true };
   const f = await browser("", { listing: { links: [[hostile]] } });
   try {
-    f.get("username").value = "separator-escape"; await f.submit(); await f.submit();
+    await f.signIn("separator-escape");
     const card = cards(f.get("links"))[0]!;
     assert.match(content(card), /pro\\u2028ject/);
     assert.match(content(card), /back\\u2029end/);
@@ -1210,7 +1388,7 @@ test("line and paragraph separators are escaped in sentences and in exact record
 test("with no request or handoff open a usable pending link is promoted to its own focus card", async () => {
   const f = await browser("");
   try {
-    f.get("username").value = "pending-focus"; await f.submit(); await f.submit();
+    await f.signIn("pending-focus");
     // Nothing else is open, so activation is the one thing this page is asking for, and the
     // one global status line and the idle step line both stay out of its way.
     assert.equal(f.get("activate-link").hidden, false);
@@ -1243,7 +1421,7 @@ test("with no workflow open the two listings are independent tabs and a failure 
   const active = activeRow("tabbed-link");
   const f = await browser("", { listing: { links: [[active]], connections: [[{ connectionId: "tabbed-connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false }]] } });
   try {
-    f.get("username").value = "tabbed"; await f.submit(); await f.submit();
+    await f.signIn("tabbed");
     assert.equal(f.get("listing-tabs").hidden, false); assert.equal(f.get("secondary-toggle").hidden, true);
     assert.equal(f.get("tab-connections").textContent, "Connections (1)"); assert.equal(f.get("tab-links").textContent, "Project links (1)");
     assert.equal(f.get("tab-connections").className, "tab-btn active"); assert.equal(f.get("tab-links").className, "tab-btn");
@@ -1285,7 +1463,7 @@ test("with no workflow open the two listings are independent tabs and a failure 
 test("a link listing failure while the Connections tab is active shows on the Project links tab and never steals focus from Disconnect", async () => {
   const f = await browser("", { listing: { links: [[activeRow("quiet-link")]], connections: [[{ connectionId: "kept-connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false }]] } });
   try {
-    f.get("username").value = "failure-while-reading-connections"; await f.submit(); await f.submit();
+    await f.signIn("failure-while-reading-connections");
     assert.equal(f.get("tab-connections").className, "tab-btn active", "Connections is the tab in use");
     f.setFailPage("links");
     f.get("refresh").onclick!();
@@ -1328,7 +1506,7 @@ test("a link listing failure while the Connections tab is active shows on the Pr
 test("a connection listing failure is reported on its own tab without disturbing the project links tab", async () => {
   const f = await browser("", { listing: { links: [[activeRow("intact-link")]] } });
   try {
-    f.get("username").value = "connection-listing-failure"; await f.submit(); await f.submit();
+    await f.signIn("connection-listing-failure");
     f.get("tab-links").onclick!();
     f.setFailPage("connections");
     f.get("refresh").onclick!();
@@ -1349,7 +1527,7 @@ test("a connection listing failure is reported on its own tab without disturbing
 test("Cancel pending connection stays demoted and separated, and its warning names only what cancelling ends", async () => {
   const f = await browser("?handoff=" + "7".repeat(64), { existing: true, listing: { links: [[activeRow("cancellable-link")]] } });
   try {
-    f.get("username").value = "cancel-warning"; await f.submit(); await f.submit();
+    await f.signIn("cancel-warning");
     // Authorize is the primary action; cancelling is a quiet destructive text control in the
     // card footer, not a dashed red box with a paragraph of warning inside it.
     assert.ok(connectHtml.includes('<button id="complete" type="button" class="btn btn-primary" hidden>Authorize this exact project connection</button>'));
@@ -1396,26 +1574,26 @@ test("the Authorized project label is hidden in every state that hides its selec
   // withheld; two make it a real choice and bring the row, its label and the select back.
   const single = await browser("?handoff=" + "8".repeat(64), { existing: true, listing: { links: [[activeRow("only-link")]] } });
   try {
-    single.get("username").value = "single-link"; await single.submit(); await single.submit();
+    await single.signIn("single-link");
     await until(() => !single.get("complete").hidden);
     paired(single, "with one selectable link"); assert.equal(single.get("project-choice").hidden, true);
     assert.equal(single.get("project-choice").children.length, 1, "the hidden select still holds the exact link");
   } finally { single.restore(); }
   const f = await browser("?handoff=" + "8".repeat(64), { existing: true, listing: { links: [[activeRow("paired-link"), { ...activeRow("second-paired-link"), generation: 5 }]] } });
   try {
-    f.get("username").value = "paired-label"; await f.submit(); await f.submit();
+    await f.signIn("paired-label");
     paired(f, "while pending"); assert.equal(f.get("project-choice").hidden, false);
     f.setState("expired"); f.get("refresh").onclick!(); await until(() => f.get("handoff-note").textContent.includes("expired"));
     paired(f, "after a terminal state"); assert.equal(f.get("project-choice").hidden, true);
   } finally { f.restore(); }
   const unread = await browser("?handoff=" + "9".repeat(64), { existing: true, listing: { malformed: "links" } });
   try {
-    unread.get("username").value = "paired-unread"; await unread.submit(); await unread.submit();
+    await unread.signIn("paired-unread");
     paired(unread, "while the link listing is unread"); assert.equal(unread.get("project-choice").hidden, true);
   } finally { unread.restore(); }
   const signedOut = await browser("", { existing: true });
   try {
-    signedOut.get("username").value = "paired-signout"; await signedOut.submit(); await signedOut.submit();
+    await signedOut.signIn("paired-signout");
     signedOut.get("signout").onclick!(); await until(() => !signedOut.get("login").disabled);
     paired(signedOut, "after sign out");
   } finally { signedOut.restore(); }
@@ -1440,14 +1618,14 @@ test("no banner above a focus card repeats what that card already states, and no
   // Step 2, the promoted activation card.
   const activate = await browser("");
   try {
-    activate.get("username").value = "no-banner-activate"; await activate.submit(); await activate.submit();
+    await activate.signIn("no-banner-activate");
     assert.equal(activate.get("activate-link").hidden, false);
     quiet(activate, "on the activation card");
   } finally { activate.restore(); }
   // Steps 3 and 4 open together, then the reviewed step 4, then an authorized step 4.
   const both = await browser("?request=mcp_req_fixture&handoff=" + "0".repeat(64), { existing: true, listing: { links: [[activeRow("quiet-banner-link")]] } });
   try {
-    both.get("username").value = "no-banner-workflow"; await both.submit(); await both.submit();
+    await both.signIn("no-banner-workflow");
     await until(() => !both.get("complete").hidden);
     quiet(both, "with steps 3 and 4 open");
     // A ready link leaves no warning either, so neither card carries a second message.
@@ -1462,7 +1640,7 @@ test("no banner above a focus card repeats what that card already states, and no
     const f = await browser("?handoff=" + "0".repeat(64), { existing: true, listing: { links: [[activeRow("terminal-link")]] } });
     try {
       f.setState(terminal);
-      f.get("username").value = "terminal-" + terminal; await f.submit(); await f.submit();
+      await f.signIn("terminal-" + terminal);
       quiet(f, `on the ${terminal} card`);
       assert.equal(f.get("handoff").className, "focus-card calm", terminal);
       assert.equal(f.visible("handoff-actions"), false, `no empty action bar on ${terminal}`);
@@ -1477,7 +1655,7 @@ test("no banner above a focus card repeats what that card already states, and no
   const refused = await browser("?handoff=" + "0".repeat(64), { existing: true });
   try {
     refused.setFailStatus(true);
-    refused.get("username").value = "refused-handoff"; await refused.submit(); await refused.submit();
+    await refused.signIn("refused-handoff");
     quiet(refused, "on the unavailable card");
     assert.equal(refused.get("handoff-hero").textContent, "This handoff is no longer available");
     assert.equal(refused.get("handoff-badge").textContent, "Unavailable");
@@ -1494,7 +1672,7 @@ test("every rendered element ID is reachable from the page script or stylesheet,
   // document for an element this markup does not render.
   const oauth = await browser("?request=mcp_req_fixture&handoff=" + "c".repeat(64), { existing: true, listing: { links: [[activeRow("audited-link")]] } });
   try {
-    oauth.get("username").value = "audited"; await oauth.submit(); await oauth.submit();
+    await oauth.signIn("audited");
     oauth.get("oauth-approve").onclick!(); await until(() => !oauth.get("return-client").hidden);
     oauth.get("secondary-toggle").onclick!();
     oauth.get("review").onclick!(); await until(() => !oauth.get("complete").hidden);
@@ -1506,7 +1684,7 @@ test("every rendered element ID is reachable from the page script or stylesheet,
   } finally { oauth.restore(); }
   const pending = await browser("");
   try {
-    pending.get("username").value = "audited-pending"; await pending.submit(); await pending.submit();
+    await pending.signIn("audited-pending");
     pending.get("activate-link-action").onclick!(); await until(() => pending.link.active && !pending.get("refresh").disabled);
     assert.deepEqual(pending.missing, []);
   } finally { pending.restore(); }
