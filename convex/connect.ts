@@ -337,13 +337,18 @@ export const cancel = mutation({ args: selector, handler: async (ctx, args) => {
 } });
 // Pre-consent ingress uses only verified identity/grant, never connection
 // authority. Caller-provided user/client/project strings cannot choose it.
-export const inspectAccess = internalQuery({ args: { bearer: v.string() }, handler: async (ctx, args) => {
+// project is the server-verified target of a bound connection, so MCP ingress can aim this
+// grant's own project tools without the host restating undiscoverable IDs. It is reported
+// only once the binding itself verified, and it is a default, never authority: every domain
+// transaction re-verifies the bearer against that exact connection.
+export const inspectAccess = internalQuery({ args: { bearer: v.string() }, handler: async (ctx, args): Promise<{ userId: string; clientId: string; connectionId: string; scopes: string[]; bound: boolean; project?: { backendId: string; projectId: string } } | null> => {
   try {
     const access = await verifiedAccess(ctx, args.bearer);
     const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
     const valid = connection && await currentConnection(ctx, connection);
     if (valid?.connection.rootCredentialId) await currentRoot(ctx, valid.connection);
-    return { userId: access.user._id, clientId: access.grant.clientId!, connectionId: access.grant._id, scopes: valid ? valid.scopes.filter(scope => access.scopes.includes(scope)) : access.scopes, bound: !!valid?.connection.rootCredentialId };
+    const bound = !!valid?.connection.rootCredentialId;
+    return { userId: access.user._id, clientId: access.grant.clientId!, connectionId: access.grant._id, scopes: valid ? valid.scopes.filter(scope => access.scopes.includes(scope)) : access.scopes, bound, project: bound ? { backendId: valid!.connection.backendId, projectId: valid!.connection.projectId } : undefined };
   } catch { return null; }
 } });
 export function connectIdentity(bearer: string, connection: Pick<Doc<"mcpConnections">, "backendId" | "projectId">, grantId: string) {

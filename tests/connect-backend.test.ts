@@ -10,10 +10,16 @@ import { mcpIngress } from "../convex/mcpIngress.js";
 import { OAUTH_SCOPES, CONNECTION_CAP_MS } from "../convex/oauthPolicy.js";
 import { CAPABILITIES, CLIENT_VERSION } from "../src/protocol.js";
 import * as projects from "../convex/projects.js";
+import * as memories from "../convex/memories.js";
+import * as approvalRequests from "../convex/approvalRequests.js";
 
 process.env.CONVEX_SITE_URL = "https://connect-fixture.convex.site";
 const site = process.env.CONVEX_SITE_URL;
 type Handler = { _handler(ctx: unknown, args: Record<string, unknown>): Promise<unknown> };
+// The real registered domain handlers the MCP project tools forward into, keyed by the
+// exact function names mcpIngress uses. Every one of them re-verifies the bearer itself.
+const domainQueries: Record<string, unknown> = { "projects:status": projects.status, "memories:projectRules": memories.projectRules, "memories:reviewList": memories.reviewList, "memories:reviewDetail": memories.reviewDetail, "approvalRequests:get": approvalRequests.get };
+const domainMutations: Record<string, unknown> = { "memories:proposeRule": memories.proposeRule, "approvalRequests:requestRule": approvalRequests.requestRule, "approvalRequests:cancel": approvalRequests.cancel };
 const signin = await import("../convex/authSignin.js");
 class ConnectFixture extends BackendFixture {
   browserUser: string | null = null;
@@ -33,7 +39,7 @@ class ConnectFixture extends BackendFixture {
       if (name === "connect:inspectAccess") return (connect.inspectAccess as unknown as Handler)._handler(ctx, args);
       if (name === "oauthAuthority:inspectBearer") return (oauth.inspectBearer as unknown as Handler)._handler(ctx, args);
       if (name === "connect:hostStatus") return (connect.hostStatus as unknown as Handler)._handler(ctx, args);
-      if (name === "projects:status") return (projects.status as unknown as Handler)._handler(ctx, args);
+      if (domainQueries[name]) return (domainQueries[name] as Handler)._handler(ctx, args);
       throw new Error(`Unexpected query ${address || name}`);
     }) as MutationCtx["runQuery"];
     ctx.runMutation = (async (ref: unknown, args: Record<string, unknown>) => {
@@ -50,6 +56,7 @@ class ConnectFixture extends BackendFixture {
       if (name === "connect:hostCancel") return (connect.hostCancel as unknown as Handler)._handler(ctx, args);
       if (name === "connect:confirmStatus") return (connect.confirmStatus as unknown as Handler)._handler(ctx, args);
       if (name === "attribution:recordHandshake") return null;
+      if (domainMutations[name]) return (domainMutations[name] as Handler)._handler(ctx, args);
       throw new Error(`Unexpected mutation ${address || name}`);
     }) as MutationCtx["runMutation"];
     return ctx;
@@ -1173,5 +1180,144 @@ test("a grant whose only recorded attempt predates attempt numbering becomes res
     assert.equal((await f.call(connect.finish, { bearer: "actual-access" }) as { state: string }).state, "bound", ended);
     assert.equal(f.rows.get(legacy)!.state, ended === "cancelled" ? "cancelled" : "pending", "the superseded row is never rewritten");
     assert.equal(f.rows.get(legacy)!.attempt, undefined, "and is never renumbered");
+  }
+});
+
+// Observed live on Claude Code: a bound grant that restated placeholder IDs was told
+// "OAuth binding required" and sent back through the whole browser consent flow, and a
+// grant that restated the real IDs was then refused for a first-party wire handshake
+// whose constants are disclosed to no MCP host anywhere. These cover the fix on both
+// surfaces without relaxing anything the domain transaction checks.
+async function connected(f: ConnectFixture, link: { linkId: Doc<"identityLinks">["_id"]; generation: number }) {
+  await reviewed(f, link);
+  const finish = await (await rpc(f, "tools/call", { name: "coord_finish_connect", arguments: {} })).json();
+  assert.match(JSON.stringify(finish), /connected/);
+}
+type ToolResult = { result?: { content?: Array<{ text: string }>; isError?: boolean }; error?: { message?: string } };
+async function callTool(f: ConnectFixture, name: string, args: Record<string, unknown> = {}) {
+  const response = await rpc(f, "tools/call", { name, arguments: args });
+  assert.equal(response.status, 200);
+  return await response.json() as ToolResult;
+}
+function toolPayload(result: ToolResult): Record<string, unknown> {
+  assert.ok(result.result && !result.result.isError, JSON.stringify(result));
+  return JSON.parse(result.result.content![0]!.text) as Record<string, unknown>;
+}
+const toolError = (result: ToolResult) => JSON.stringify(result);
+const ruleSource = { kind: "repository" as const, repository: "https://example.test/repo", revision: "c".repeat(40), path: "src/editor.ts", contentHash: "d".repeat(64) };
+const proposal = (memoryId: string) => ({ memoryId, content: "Preserve keyboard access in the editor.", sources: [ruleSource], applicability: ["src/editor.ts"], confidence: "Source inspection; human review required" });
+
+test("bound project tools act on this grant's own project with no identity, target or handshake arguments", async () => {
+  const { f, link } = await setup();
+  await connected(f, link);
+  f.patch(f.find("projects", "project")._id, { sharingApproved: true });
+  // The advertised schemas never ask a host for an ID it cannot discover, and never ask it
+  // to declare first-party capability names, which a host reads as an escalation request.
+  const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string; inputSchema: { properties?: Record<string, unknown>; required?: string[] }; annotations?: { idempotentHint?: boolean } }> } };
+  const advertised = new Map(listing.result.tools.map(tool => [tool.name, tool.inputSchema]));
+  for (const name of ["coord_status", "coord_project_rules", "coord_review_memories", "coord_review_memory", "coord_propose_rule", "coord_request_rule_approval", "coord_approval_request", "coord_cancel_approval_request"]) {
+    const schema = advertised.get(name); assert.ok(schema, name);
+    for (const field of ["protocolVersion", "clientVersion", "capabilities"]) assert.equal(schema.properties?.[field], undefined, `${name}.${field}`);
+    for (const field of ["backendId", "projectId", "requestId"]) assert.ok(!(schema.required ?? []).includes(field), `${name}.${field}`);
+  }
+  assert.deepEqual(advertised.get("coord_status")!.required ?? [], []);
+  // An optional requestId makes a host retry a second attempt, so the two writes that
+  // cannot absorb one must not advertise themselves as safe to repeat. Cancel still can.
+  const annotated = new Map(listing.result.tools.map(tool => [tool.name, tool.annotations]));
+  for (const name of ["coord_propose_rule", "coord_request_rule_approval"]) assert.equal(annotated.get(name)?.idempotentHint, false, name);
+  assert.equal(annotated.get("coord_cancel_approval_request")?.idempotentHint, true);
+  // Two reads and three writes, every one of them called exactly as a host can call it.
+  assert.equal((toolPayload(await callTool(f, "coord_status")).project as { id: string }).id, "project");
+  assert.deepEqual(toolPayload(await callTool(f, "coord_project_rules")).rules, []);
+  assert.deepEqual(toolPayload(await callTool(f, "coord_review_memories", { kind: "rule" })).memories, []);
+  const proposed = toolPayload(await callTool(f, "coord_propose_rule", proposal("rule_default")));
+  assert.equal(proposed.status, "proposed"); assert.equal(proposed.authorityGranted, false);
+  assert.equal(f.find("memories", "rule_default").projectId, "project");
+  const detail = toolPayload(await callTool(f, "coord_review_memory", { memoryId: "rule_default", revision: proposed.revision, hash: proposed.hash }));
+  assert.equal(detail.complete, true);
+  // The approval request's own ID is the server-generated request ID, and it is returned,
+  // so a host that supplied nothing can still read that exact record back and withdraw it.
+  const requested = toolPayload(await callTool(f, "coord_request_rule_approval", { memoryId: "rule_default", revision: proposed.revision, hash: proposed.hash }));
+  assert.equal(requested.state, "pending"); assert.equal(requested.authorityGranted, false);
+  const approvalRequestId = (requested.envelope as { id: string }).id;
+  assert.match(approvalRequestId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal((toolPayload(await callTool(f, "coord_approval_request", { approvalRequestId })).envelope as { id: string }).id, approvalRequestId);
+  assert.equal(toolPayload(await callTool(f, "coord_cancel_approval_request", { approvalRequestId })).state, "cancelled");
+  const cancelled = structuredClone(f.find("approvalRequests", approvalRequestId));
+  assert.equal(cancelled.state, "cancelled");
+  // Repeating cancel under a second generated request ID succeeds and leaves the exact
+  // record and the returned view untouched, which is why it keeps idempotentHint: true.
+  assert.equal(toolPayload(await callTool(f, "coord_cancel_approval_request", { approvalRequestId })).state, "cancelled");
+  assert.deepEqual(f.find("approvalRequests", approvalRequestId), cancelled);
+  // Idempotency is preserved exactly: an explicit request ID still replays the identical
+  // payload, and a generated one deliberately makes each call its own request.
+  const pinned = toolPayload(await callTool(f, "coord_propose_rule", { ...proposal("rule_pinned"), requestId: "host_retry" }));
+  assert.deepEqual(toolPayload(await callTool(f, "coord_propose_rule", { ...proposal("rule_pinned"), requestId: "host_retry" })), pinned);
+  assert.equal([...f.rows.values()].filter(row => row._table === "memories").length, 2);
+  assert.match(toolError(await callTool(f, "coord_propose_rule", proposal("rule_pinned"))), /Memory identity already used/);
+  assert(!JSON.stringify([...f.rows.values()]).includes("actual-access"));
+});
+
+test("an explicit wrong target fails closed naming this connection's bound project instead of claiming it is unbound", async () => {
+  const { f, link } = await setup();
+  await connected(f, link);
+  const { _id, _creationTime, ...project } = f.find("projects", "project"); void _id; void _creationTime;
+  await f.context().db.insert("projects", { ...project, id: "other_project" });
+  f.patch(f.find("credentials", "agent")._id, { projectIds: ["project", "other_project"] });
+  // An explicitly supplied correct target is honoured, not just tolerated: the same `??`
+  // branch that forwards a wrong target verbatim must forward a right one verbatim too.
+  for (const target of [{ backendId: "backend" }, { projectId: "project" }, { backendId: "backend", projectId: "project" }]) {
+    assert.equal((toolPayload(await callTool(f, "coord_status", target)).project as { id: string }).id, "project");
+  }
+  const before = structuredClone(f.rows);
+  for (const target of [{ projectId: "other_project" }, { backendId: "other_backend" }, { backendId: "other_backend", projectId: "other_project" }]) {
+    const refused = toolError(await callTool(f, "coord_status", target));
+    assert.match(refused, /bound to project project on backend backend/);
+    assert.match(refused, /remains bound and needs no re-authorization/);
+    assert.doesNotMatch(refused, /OAuth binding required/);
+  }
+  // The same distinction holds for a direct Convex caller, as its own error code.
+  await assert.rejects(f.call(projects.status, { ...request(), projectId: "other_project" }), code("FORBIDDEN"));
+  await assert.rejects(f.call(projects.status, { ...request(), projectId: "other_project" }), (error: unknown) => /bound to project project on backend backend/.test((error as { data: { message: string } }).data.message));
+  // A target mismatch is never silently redirected at the bound project, and never writes.
+  assert.deepEqual(f.rows, before);
+  assert.equal((await f.call(projects.status, request()) as { project: { id: string } }).project.id, "project");
+});
+
+test("an unbound grant lists no project tool and cannot call one even with no arguments", async () => {
+  const { f } = await setup();
+  const before = structuredClone(f.rows);
+  const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string }> } };
+  assert.deepEqual(listing.result.tools.map(tool => tool.name), ["coord_finish_connect", "coord_connect_status", "coord_cancel_connect"]);
+  for (const name of ["coord_status", "coord_project_rules", "coord_propose_rule"]) {
+    assert.match(toolError(await callTool(f, name)), /error|not found|unknown/i);
+    assert.doesNotMatch(toolError(await callTool(f, name)), /"isError":false/);
+  }
+  assert.deepEqual(f.rows, before);
+});
+
+test("optional target arguments grant no scope: a read-only connection still cannot propose", async () => {
+  const { f, link } = await setup();
+  f.grant.scopes = ["coord:read"];
+  await connected(f, link);
+  f.patch(f.find("projects", "project")._id, { sharingApproved: true });
+  const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string }> } };
+  const names = listing.result.tools.map(tool => tool.name);
+  assert(names.includes("coord_status"));
+  for (const withheld of ["coord_propose_rule", "coord_request_rule_approval", "coord_cancel_approval_request"]) assert(!names.includes(withheld), withheld);
+  assert.equal((await rpc(f, "tools/call", { name: "coord_propose_rule", arguments: proposal("rule_unscoped") })).status, 403);
+  // Authority is the domain transaction's, not the MCP surface's: the same bearer calling
+  // the registered mutation directly is refused by the OAuth scope check itself.
+  await assert.rejects(f.call(memories.proposeRule, { ...request(), ...proposal("rule_unscoped") }), code("FORBIDDEN"));
+  await assert.rejects(f.call(memories.proposeRule, { ...request(), ...proposal("rule_unscoped") }), (error: unknown) => /OAuth scope does not permit this operation/.test((error as { data: { message: string } }).data.message));
+  assert(![...f.rows.values()].some(row => row._table === "memories"));
+});
+
+test("direct Convex callers still carry and still fail the first-party wire handshake", async () => {
+  const { f, link } = await setup();
+  await connected(f, link);
+  assert.equal((await f.call(projects.status, request()) as { project: { id: string } }).project.id, "project");
+  for (const incompatible of [{ protocolVersion: 2 }, { clientVersion: "0.0.1" }, { capabilities: [] }, { capabilities: ["auth-v1"] }]) {
+    await assert.rejects(f.call(projects.status, { ...request(), ...incompatible }), code("PROTOCOL_INCOMPATIBLE"));
   }
 });
