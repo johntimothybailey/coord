@@ -1,6 +1,6 @@
 /** Loopback-only UI fixture. No real authenticator, identity or backend. */
 import { createServer } from "node:http";
-import { connectHtml, connectCss } from "../convex/connectPage.js";
+import { connectHtml, connectCss, connectFaviconSvg } from "../convex/connectPage.js";
 import { connectJs } from "../convex/connectAssets.generated.js";
 const fixture = `"use strict";
 const originalFetch=window.fetch.bind(window), token={accessToken:"fixture.access.signature",refreshToken:"fixture-only-refresh",refreshTokenExpiresAt:Date.now()+3600000,userId:"fixture-public-user"};
@@ -52,6 +52,7 @@ const server = createServer((request, response) => {
   if (path === "/connect") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end(connectHtml.replace('<script src="/connect/app.js" defer>', '<script src="/fixture.js"></script><script src="/connect/app.js" defer>').replace('<main id="stage">', '<main id="stage"><p role="note" style="padding:12px;border:2px solid #a65c00;border-radius:12px;color:#fcd34d">FIXTURE ONLY · fake authenticator and RPC. No account, project authority or human qualification. Fixture-only rehearsal switches: ?fixture-connections=single, ?fixture-fail=connections, ?fixture-fail=status, ?fixture-fail=links, ?fixture-review=fail, ?fixture-links=none, ?fixture-signin=existing for one-click sign-in, ?fixture-signin=refused for the refused-prompt retry, ?request= for the OAuth focus card, ?handoff= for the binding focus card, and neither for the pending-link focus card and the tabbed management view.</p>')); }
   else if (path === "/fixture.js" || path === "/connect/app.js") { response.setHeader("Content-Type", "text/javascript"); response.end(path === "/fixture.js" ? fixture : connectJs); }
   else if (path === "/connect/style.css") { response.setHeader("Content-Type", "text/css"); response.end(connectCss); }
+  else if (path === "/connect/favicon.svg") { response.setHeader("Content-Type", "image/svg+xml; charset=utf-8"); response.end(connectFaviconSvg); }
   else { response.statusCode = 404; response.end("Fixture route unavailable"); }
 });
 server.listen(0, "127.0.0.1", () => {
