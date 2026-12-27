@@ -308,7 +308,7 @@ export async function startConnect(): Promise<void> {
     card.append(top);
     // Directly under that button, so an outcome cannot be reported somewhere the human
     // who pressed it is not looking.
-    if (options.outcome) card.append(options.outcome);
+    if (options.outcome) { options.outcome.setAttribute("role", "status"); options.outcome.setAttribute("aria-live", "polite"); card.append(options.outcome); }
     const meta = document.createElement("div"); meta.className = "record-meta";
     for (const entry of options.meta) { const span = document.createElement("span"); span.textContent = cleanText(entry); meta.append(span); }
     card.append(meta);
@@ -623,7 +623,14 @@ export async function startConnect(): Promise<void> {
       meta: [`Backend ${link.backendId}`, `Agent access source ${link.sourceCredentialId}`, `In force now: ${link.inForce ? "yes" : "no"}`, link.active ? `Activation record: activated${link.inForce ? "" : " — a record, not current authority"}` : `Activate by ${expiryDescription(link.activationExpiresAt)}`, `Link access ends ${expiryDescription(link.expiresAt)}`],
       explanation: usable ? link.active ? "Active and selectable for an exact project connection; this listing alone is not proof of current authority." : "Pending activation: compare this exact generation with the owner receipt in your own protected terminal, then activate it." : unselectableNote(link.reason),
       details: link, scopes: link.scopes, outcome: activate ? outcome : undefined,
-      action: activate ? { label: "Activate this project link", primary: true, run: () => { void runActivation(link, (message, failed) => { outcome.className = failed ? "callout failed" : "callout"; outcome.textContent = message; outcome.hidden = !message; }); } } : undefined,
+      action: activate ? { label: "Activate this project link", primary: true, run: () => { void runActivation(link, (message, failed) => {
+        outcome.className = failed ? "callout failed" : "callout"; outcome.textContent = message; outcome.hidden = !message;
+        // The listing reloads before the rest of a refresh runs, so a failure thrown after
+        // that reload reaches a card the document has already replaced. The one global
+        // status line is where it has to go instead: an outcome that reaches no surface at
+        // all is the whole defect this control was fixed for.
+        if (message && !outcome.isConnected) announce(message);
+      }); } } : undefined,
     });
     if (usable) counts.usable++;
     if (activate) counts.pending++;

@@ -12,10 +12,18 @@ class Element {
   textContent = ""; open = false; hidden = false; disabled = false; value = ""; className = ""; type = ""; children: Element[] = [];
   attributes = new Map<string, string>();
   parent?: Element;
+  // Only the elements scraped out of connectHtml are in the rendered document to begin with;
+  // everything else reaches it by being appended under one of them.
+  rooted = false;
   onclick?: () => void; onchange?: () => void; oninput?: () => void; onsubmit?: (event: { preventDefault(): void }) => void;
   constructor(readonly tag: string) {}
   append(child: Element) { child.parent?.detach(child); child.parent = this; this.children.push(child); if (this.tag === "select" && !this.value) this.value = child.value; }
   detach(child: Element) { const index = this.children.indexOf(child); if (index >= 0) this.children.splice(index, 1); }
+  // Node.isConnected: true when the root of this node's own tree is in the document. A
+  // replaceChildren() on a host therefore disconnects that whole subtree, not just the
+  // child it detached, which is exactly what a browser reports and exactly the state a
+  // re-rendered record card leaves its outcome line in.
+  get isConnected(): boolean { let node: Element = this; while (node.parent) node = node.parent; return node.rooted; }
   replaceChildren() { for (const child of this.children) child.parent = undefined; this.children = []; this.value = ""; }
   setAttribute(name: string, value: string) { if (name === "disabled") { this.disabled = true; return; } this.attributes.set(name, value); }
   removeAttribute(name: string) { if (name === "disabled") this.disabled = false; else this.attributes.delete(name); }
@@ -44,7 +52,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
-  for (const match of connectHtml.matchAll(/<(\w+)[^>]*\bid="([^"]+)"([^>]*)>/g)) { const element = new Element(match[1]!); element.hidden = match[3]!.includes("hidden"); elements.set(match[2]!, element); all.push(element); }
+  for (const match of connectHtml.matchAll(/<(\w+)[^>]*\bid="([^"]+)"([^>]*)>/g)) { const element = new Element(match[1]!); element.hidden = match[3]!.includes("hidden"); element.rooted = true; elements.set(match[2]!, element); all.push(element); }
   // The scrape above is flat, so static markup nesting is reconstructed from connectHtml
   // itself. Without it, asserting that a badge is "visible" would only read its own hidden
   // flag and would pass while an ancestor is not rendered at all — exactly the case for
@@ -68,7 +76,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   // Page rows always carry an explicit selectability verdict; links classify on it alone.
   const link = { linkId: "link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, selectable: true };
   const connection = { connectionId: "connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
-  let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false, failActivate = false;
+  let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false, failActivate = false, failRequest = false;
   // The native prompt is the only step no fixture can perform, so both of its real-world
   // refusals are armable here: one refusal with an exact DOMException-shaped name (consumed
   // once, so the retry after it reaches the authenticator), and one prompt held open until
@@ -139,7 +147,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       case "connect:cancel": state = "cancelled"; value = { state }; break;
       // authRequest "absent" is the unavailable/expired selector; any other value is the
       // authoritative status this page must report rather than assume.
-      case "mcpConsent:getAuthRequest": value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: options.clientName ?? "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
+      case "mcpConsent:getAuthRequest": if (failRequest) throw new Error("Synthetic refused consent read"); value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: options.clientName ?? "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
       case "mcpConsent:authorize": value = { redirectUrl: "http://127.0.0.1:1234/callback?code=private-code-canary&state=private-state-canary" }; break;
       default: throw new Error("Unexpected fixture RPC " + payload.path);
     }
@@ -172,7 +180,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   // as existing and two for a brand-new one, so every test that only needs an account signed
   // in says so once here instead of hard-coding a click count it does not care about.
   const signIn = async (username: string) => { get("username").value = username; get("username").oninput!(); await submit(); if (!options.existing) await submit(); };
-  return { get, visible, click, clickable, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, setFailActivate(value: boolean) { failActivate = value; }, failNative(name: string) { nativeFailure = name; }, holdNative(value: boolean) { nativeHold = value; }, submit, signIn, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
+  return { get, visible, click, clickable, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, setFailActivate(value: boolean) { failActivate = value; }, setFailRequest(value: boolean) { failRequest = value; }, failNative(name: string) { nativeFailure = name; }, holdNative(value: boolean) { nativeHold = value; }, submit, signIn, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
 }
 
 test("Connect routes derive public origins, preserve security headers and version fixed assets without changing approval routes", async () => {
@@ -1559,6 +1567,10 @@ test("a per-card activation always reports its own outcome in the card that was 
     const failure = descend(card).find(child => child.className === "callout failed");
     assert.ok(failure && !failure.hidden, "the refusal is reported in the card that was pressed");
     assert.equal(refused.visible(failure!), true);
+    // Announced, not just drawn: a screen reader hears the outcome of the button it pressed,
+    // exactly as #activate-error and every other message surface on this page already does.
+    assert.equal(failure!.attributes.get("role"), "status");
+    assert.equal(failure!.attributes.get("aria-live"), "polite");
     assert.match(failure!.textContent, /refused or could not be reached/);
     assert.match(failure!.textContent, /no project permission is confirmed/);
     assert.match(failure!.textContent, /A submitted request may still have completed/);
@@ -1618,6 +1630,39 @@ test("a per-card activation always reports its own outcome in the card that was 
     assert.equal(promoted.get("activate-link").hidden, true);
     assert.equal(promoted.get("activate-error").textContent, "", "a successful read retires the earlier refusal");
   } finally { promoted.restore(); }
+});
+
+test("a post-activation read failure that outlives its card is reported in the status line instead of vanishing", async () => {
+  // Round 2, verifier Finding 1: the listing reloads before the rest of a refresh runs, so a
+  // throw after that reload — reachable only through the step 3 consent read — writes to a
+  // card the document has already replaced. That outcome used to reach no surface at all,
+  // because runActivation catches the error itself and attempt's global fallback never
+  // fires. The activation really happened and the reloaded row truthfully reads Active; what
+  // went missing was the one fact the human needed, that the reads after it did not refresh.
+  const unread = await browser("?request=mcp_req_fixture", { existing: true });
+  try {
+    await unread.signIn("card-activate-unread");
+    unread.click("secondary-toggle");
+    const button = unread.clickable(control(unread.get("links"), "Activate this project link")!);
+    unread.setFailRequest(true);
+    unread.click(button);
+    await until(() => unread.link.active && !unread.get("refresh").disabled);
+    const reloaded = cards(unread.get("links"))[0]!;
+    assert.equal(badgeOf(reloaded)[0], "Active", "the activation really completed and the reloaded row says so");
+    // The card that was pressed is gone with the reload, so the outcome lands in the one
+    // surface that is still on screen rather than on a node the document no longer holds.
+    assert.equal(descend(reloaded).some(child => child.className === "callout failed"), false);
+    assert.equal(unread.visible("status"), true, "a post-activation read failure never disappears");
+    assert.match(unread.get("status").textContent, /This generation was activated, but your records could not be re-read afterwards/);
+    assert.match(unread.get("status").textContent, /no project permission is confirmed by this page/);
+    assert.match(unread.get("status").textContent, /Choose Refresh in the account menu/);
+    assert.doesNotMatch(unread.get("status").textContent, /refused or could not be reached/);
+    // Recovery is the control that note names, and it clears the line it replaced.
+    unread.setFailRequest(false);
+    unread.click("refresh");
+    await until(() => !unread.get("refresh").disabled && !unread.get("oauth-approve").hidden);
+    assert.equal(unread.visible("status"), false);
+  } finally { unread.restore(); }
 });
 
 test("two pending generations with nothing selectable keep the project link listing expanded instead of collapsing every Activate button", async () => {
@@ -1683,6 +1728,10 @@ test("with no pending activation to reach, the listings stay collapsed behind a 
   assert.match(connectCss, /\.drawer-toggle:hover\{border-color:rgba\(34,211,238,\.70\);[^}]*color:#fff\}/);
   assert.match(connectCss, /\.drawer-toggle:focus-visible\{border-color:rgba\(34,211,238,\.70\)/);
   assert.match(connectCss, /\.drawer-toggle\.failed\{border-color:rgba\(244,63,94,\.45\)/);
+  // Declared after the plain .failed rule and at higher specificity, so a failed pill still
+  // brightens under the cursor instead of staying frozen at its resting colours.
+  assert.match(connectCss, /\.drawer-toggle\.failed:hover,\.drawer-toggle\.failed:focus-visible\{border-color:rgba\(244,63,94,\.75\);color:#fff\}/);
+  assert.ok(connectCss.indexOf(".drawer-toggle.failed:hover") > connectCss.indexOf(".drawer-toggle:hover"), "the failed hover rule follows the plain one");
   assert.match(connectCss, /\.drawer-toggle\[aria-expanded="true"\] \.drawer-chevron\{transform:rotate\(180deg\)\}/);
   // Mobile keeps it a full-width tappable pill rather than shrinking it back to a caption.
   assert.match(connectCss.slice(connectCss.indexOf("@media(max-width:620px)")), /\.drawer-toggle\{width:100%;padding:12px 16px\}/);
