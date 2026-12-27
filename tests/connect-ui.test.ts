@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { httpRouter } from "convex/server";
-import { registerConnectRoutes, connectHtml, connectCss } from "../convex/connectPage.js";
+import { registerConnectRoutes, connectHtml, connectCss, connectFaviconSvg } from "../convex/connectPage.js";
 import { connectJs } from "../convex/connectAssets.generated.js";
 import { startConnect, creationOptions, requestOptions, credentialResponse, scopeDescription, expiryDescription } from "../web/connect.js";
 
@@ -55,6 +55,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
     for (const match of connectHtml.matchAll(/<(\/?)([a-z0-9!]+)([^>]*)>/g)) {
       const tag = match[2]!;
       if (["!doctype", "meta", "link", "input", "br", "img", "hr"].includes(tag)) continue;
+      if (match[3]!.endsWith("/")) continue;
       if (match[1] === "/") { open.pop(); continue; }
       const id = /\bid="([^"]+)"/.exec(match[3]!)?.[1];
       if (id) ancestry.set(id, open.filter((value): value is string => value !== undefined));
@@ -170,7 +171,24 @@ test("Connect routes derive public origins, preserve security headers and versio
     const router = httpRouter(); registerConnectRoutes(router);
     const get = async (path: string, origin = site) => { const route = router.lookup(path, "GET"); assert(route); return (route[0] as unknown as { _handler(ctx: unknown, request: Request): Promise<Response> })._handler({}, new Request(origin + path)); };
     const html = await get("/connect"); assert.equal(html.status, 200); assert.equal(html.headers.get("Cache-Control"), "no-store"); assert.equal(html.headers.get("Referrer-Policy"), "no-referrer"); assert.equal(html.headers.get("X-Frame-Options"), "DENY"); assert.equal(html.headers.get("Cross-Origin-Resource-Policy"), "same-origin"); assert.match(html.headers.get("Permissions-Policy")!, /publickey-credentials-get=\(self\)/); assert.match(html.headers.get("Content-Security-Policy")!, /connect-src 'self' https:\/\/connect-ui.convex.cloud/);
-    assert.match(await html.text(), /app.js\?v=[a-f0-9]{64}" integrity="sha256-/);
+    const markup = await html.text();
+    assert.match(markup, /app.js\?v=[a-f0-9]{64}" integrity="sha256-/);
+    // Subresource integrity covers stylesheets and scripts only, so the icon link is versioned
+    // for cache busting and nothing else: pinning its whole rendered tag is what proves no
+    // ignored-and-therefore-misleading integrity claim was attached to it.
+    assert.match(/<link rel="icon"[^>]*>/.exec(markup)![0], /^<link rel="icon" type="image\/svg\+xml" href="\/connect\/favicon\.svg\?v=[a-f0-9]{64}">$/);
+    // default-src 'none' would block the page's own icon, so exactly one image source is added
+    // and it is this origin: no data: URL, no inline allowance and no external host.
+    const csp = html.headers.get("Content-Security-Policy")!.split("; ");
+    for (const directive of ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self'", `connect-src 'self' ${backend}`, "frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'"]) assert.ok(csp.includes(directive), directive);
+    assert.doesNotMatch(csp.join("; "), /data:|unsafe-inline|unsafe-eval/);
+    // The icon is served by this deployment, from the same origin-checked route table and under
+    // the same security headers as every other fixed asset.
+    const icon = await get("/connect/favicon.svg");
+    assert.equal(icon.status, 200); assert.equal(icon.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+    assert.equal(icon.headers.get("Cache-Control"), "no-store"); assert.equal(icon.headers.get("X-Content-Type-Options"), "nosniff"); assert.equal(icon.headers.get("Referrer-Policy"), "no-referrer"); assert.equal(icon.headers.get("X-Frame-Options"), "DENY"); assert.equal(icon.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
+    assert.equal(await icon.text(), connectFaviconSvg);
+    assert.equal((await get("/connect/favicon.svg", "https://foreign.example")).status, 403);
     assert.deepEqual(await (await get("/connect/config")).json(), { siteOrigin: site, backendUrl: backend });
     assert.equal((await get("/connect", "https://foreign.example")).status, 403);
     assert.match(await (await get("/connect/third-party-notices.txt")).text(), /Apache License/); assert.equal(await (await get("/connect/app.js")).text(), connectJs); assert.equal(router.lookup("/approval", "GET"), null);
@@ -181,9 +199,14 @@ test("Connect routes derive public origins, preserve security headers and versio
 test("the redesigned page loads nothing external and reaches the DOM only through textContent", () => {
   // A redesign is exactly where a CDN font, icon sprite or markup helper creeps in, so both
   // fixed assets are re-checked for any off-origin reference and any HTML-writing sink.
-  for (const [name, source] of [["markup", connectHtml], ["stylesheet", connectCss]] as const) {
-    assert.doesNotMatch(source, /https?:\/\//, `${name} loads no external origin`);
-    assert.doesNotMatch(source, /url\(/, `${name} fetches no external asset`);
+  for (const [name, source] of [["markup", connectHtml], ["stylesheet", connectCss], ["icon", connectFaviconSvg]] as const) {
+    // The inline mark and the icon declare the SVG XML namespace and paint from a same-document
+    // gradient reference. A namespace declaration is never resolved and url(#id) names a node in
+    // this very document, so both are removed by exact literal and the boundary is re-applied:
+    // any real origin, and any url() that could leave the document, still fails here.
+    const fetched = source.replaceAll(' xmlns="http://www.w3.org/2000/svg"', "").replace(/url\(#[a-z0-9-]+\)/g, "");
+    assert.doesNotMatch(fetched, /https?:\/\//, `${name} loads no external origin`);
+    assert.doesNotMatch(fetched, /url\(/, `${name} fetches no external asset`);
   }
   for (const sink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "new Function"]) assert.equal(connectJs.includes(sink), false, sink);
   assert.doesNotMatch(connectJs, /\beval\s*\(/);
@@ -931,6 +954,37 @@ test("the Account popover is the only identity chrome and holds the exact ID wit
   assert.ok(connectHtml.includes('<span class="wordmark">Coord</span>'));
 });
 
+test("the masthead renders the inline Tether Nautilus mark beside the wordmark and the page self-hosts its own optical icon", () => {
+  // The mark is inline first-party markup, never a fetched image, sprite or CSS background, so
+  // it draws under default-src 'none'. It sits beside a wordmark that already reads "Coord", so
+  // it is decorative: hidden from assistive technology and taken out of the focus order.
+  const brand = connectHtml.slice(connectHtml.indexOf('<div class="brand">'), connectHtml.indexOf('<span id="origin">'));
+  assert.match(brand, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" class="brand-mark" viewBox="0 0 128 128" width="24" height="24" aria-hidden="true" focusable="false" fill="none">/);
+  assert.ok(brand.indexOf("<svg") < brand.indexOf('<span class="wordmark">Coord</span>'), "the mark precedes the wordmark");
+  // The gradient ID is namespaced to this mark, so adding a second inline SVG later cannot
+  // silently repaint it by colliding on a bare name like "grad".
+  assert.match(brand, /<linearGradient id="coord-nautilus-athena-grad"/);
+  assert.match(brand, /fill="url\(#coord-nautilus-athena-grad\)"/);
+  assert.doesNotMatch(brand, /\sstyle="/, "the mark carries no inline style attribute");
+  assert.equal(connectHtml.includes("<style"), false, "the page carries no style element");
+  assert.equal(connectHtml.includes("<img"), false, "the mark is markup, not a fetched image");
+  // 24px of mark rides the wordmark's centre line rather than sharing its baseline, and it
+  // neither shrinks nor picks up the inline-layout descender gap. The <=620px block leaves both
+  // rules alone, so the whisper-thin header is identical on a phone.
+  assert.match(connectCss, /\.brand\{display:flex;align-items:center;gap:9px;min-width:0\}/);
+  assert.match(connectCss, /\.brand-mark\{flex:none;display:block\}/);
+  assert.doesNotMatch(connectCss.slice(connectCss.indexOf("@media(max-width:620px)")), /\.brand/, "the mobile block never overrides the brand row");
+  // The tab icon is a separate, denser drawing on a dark tile, not the masthead mark reused at
+  // 16px, and the tile's paint server is declared before the tile that sits over it.
+  assert.match(connectFaviconSvg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 128 128" fill="none">/);
+  assert.ok(connectFaviconSvg.indexOf("<defs>") < connectFaviconSvg.indexOf("<rect"), "the paint server is defined before the tile");
+  assert.match(connectFaviconSvg, /<rect width="128" height="128" rx="28" fill="#060E1F"\/>/);
+  assert.match(connectFaviconSvg, /<linearGradient id="coord-favicon-grad"/);
+  // It is a static image and nothing else: no executable content, no styling hook a CSP cannot
+  // see, and — the namespace declaration aside — no URL of any kind.
+  for (const forbidden of ["<script", "<style", " style=", "<foreignObject", "<use", "http"]) assert.equal(connectFaviconSvg.replace(' xmlns="http://www.w3.org/2000/svg"', "").includes(forbidden), false, forbidden);
+});
+
 test("Copy ID copies the exact full identifier and degrades where no clipboard exists", async () => {
   const absent = await browser();
   try {
@@ -1666,7 +1720,7 @@ test("no banner above a focus card repeats what that card already states, and no
 test("every rendered element ID is reachable from the page script or stylesheet, and the script reaches for no absent element", async () => {
   const ids = [...connectHtml.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]!);
   assert.equal(new Set(ids).size, ids.length, "no duplicate element ID");
-  const orphaned = ids.filter(id => !connectJs.includes(`"${id}"`) && !connectJs.includes(`'${id}'`) && !connectCss.includes(`#${id}`));
+  const orphaned = ids.filter(id => !connectJs.includes(`"${id}"`) && !connectJs.includes(`'${id}'`) && !connectCss.includes(`#${id}`) && !connectHtml.includes(`url(#${id})`));
   assert.deepEqual(orphaned, [], "every rendered ID is used by the script or the stylesheet");
   // The reverse direction: exercise every workflow and assert the script never asked the
   // document for an element this markup does not render.
