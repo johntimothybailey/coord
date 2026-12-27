@@ -43,6 +43,15 @@ const display = (value: unknown) => JSON.stringify(value, null, 2).replace(/[\p{
 // for the value compared against an owner link plan.
 const truncateId = (value: string) => value.length <= 20 ? value : `${value.slice(0, 8)}…${value.slice(-6)}`;
 const signinDefaultNote = "Sign in or create an account with a passkey. No project authority is granted by login.";
+// The static step 2 subtitle, restated here because the promoted card appends to it when a
+// handoff is already waiting behind the activation.
+const activateDefaultSub = "An owner installed this exact link for your account. Compare it with the receipt in your own protected terminal, then activate it.";
+// An activation is taken from a card that can sit far below the fold, so these report what
+// actually happened beside the control that was clicked. Neither claims an outcome the
+// server confirmed: a request that did not answer here may still have completed.
+const activatingNote = "Activating this exact generation…";
+const activationRefused = "This activation did not complete here: the request was refused or could not be reached, so nothing on this page shows this generation as activated and no project permission is confirmed. Nothing was cancelled. A submitted request may still have completed, so choose Refresh in the account menu to read authoritative status before choosing Activate this project link again.";
+const activationUnread = "This generation was activated, but your records could not be re-read afterwards, so nothing here shows their current state and no project permission is confirmed by this page. Choose Refresh in the account menu to read authoritative status.";
 export function decode64(value: string): Uint8Array<ArrayBuffer> { return Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/").padEnd(Math.ceil(value.length / 4) * 4, "=")), c => c.charCodeAt(0)); }
 const encode64 = (value: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(value))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 export function creationOptions(value: unknown): PublicKeyCredentialCreationOptions {
@@ -285,15 +294,21 @@ export async function startConnect(): Promise<void> {
   // One compact record card: an exact title, a glowing status badge, short metadata, one
   // concise explanation and the exact selectors in an expandable. The explanation is
   // deliberately one sentence per state rather than the same paragraph on every card.
-  function recordCard(parent: HTMLElement, options: { title: string; badge: string; tone: Tone; meta: string[]; explanation: string; details: unknown; scopes?: unknown; dim?: boolean; action?: { label: string; run: () => void } }) {
+  function recordCard(parent: HTMLElement, options: { title: string; badge: string; tone: Tone; meta: string[]; explanation: string; details: unknown; scopes?: unknown; dim?: boolean; outcome?: HTMLElement; action?: { label: string; run: () => void; primary?: boolean } }) {
     const card = document.createElement("div"); card.className = options.dim ? "record-card dim" : "record-card";
     const top = document.createElement("div"); top.className = "record-top";
     const title = document.createElement("div"); title.className = "record-title";
     const name = document.createElement("code"); name.textContent = cleanText(options.title);
     const mark = document.createElement("span"); mark.className = `badge badge-${options.tone}`; mark.textContent = options.badge;
     title.append(name); title.append(mark); top.append(title);
-    if (options.action) { const button = document.createElement("button"); button.type = "button"; button.className = "mini"; button.textContent = options.action.label; button.onclick = options.action.run; top.append(button); }
+    // The one action a card asks for is a real primary button, never a text link that reads
+    // like the Exact record selectors disclosure beside it. A destructive or incidental
+    // action stays the quiet control it was.
+    if (options.action) { const button = document.createElement("button"); button.type = "button"; button.className = options.action.primary ? "btn btn-primary card-action" : "mini"; button.textContent = options.action.label; button.onclick = options.action.run; top.append(button); }
     card.append(top);
+    // Directly under that button, so an outcome cannot be reported somewhere the human
+    // who pressed it is not looking.
+    if (options.outcome) card.append(options.outcome);
     const meta = document.createElement("div"); meta.className = "record-meta";
     for (const entry of options.meta) { const span = document.createElement("span"); span.textContent = cleanText(entry); meta.append(span); }
     card.append(meta);
@@ -350,7 +365,7 @@ export async function startConnect(): Promise<void> {
   // disables the other, and Disconnect stays reachable when link listing fails.
   const selectableLinks = new Map<string, Link>();
   const cursors: Record<Section, string | null> = { links: null, connections: null };
-  const counts = { links: 0, usable: 0, connections: 0 };
+  const counts = { links: 0, usable: 0, pending: 0, connections: 0 };
   const footers: Record<Section, HTMLElement> = { links: document.createElement("div"), connections: document.createElement("div") };
   const connectionNote = document.createElement("p");
   for (const key of ["links", "connections"] as const) footers[key].className = "action-bar";
@@ -404,7 +419,7 @@ export async function startConnect(): Promise<void> {
     : availability() === "unavailable"
     ? `No project is selectable here while that listing is unread, so there is nothing to review or authorize yet. ${linkListingUnavailable}`
     : availability() === "pending"
-      ? `A project link for this account is not active yet. Choose Activate this project link under 2. Project links, then return here: this step reads the exact connection for you.${unreadLinkPages()}`
+      ? `A project link for this account is not active yet. Choose Activate this project link ${promoteActivation() ? "in 2. Activate project link above" : "under 2. Project links"}; this step then reads the exact connection for you automatically, with nothing further to find.${unreadLinkPages()}`
       : `Application user ID ${signedInUserId} has no selectable project link, so there is nothing to authorize here yet. Install and activate an owner link plan for this exact ID. ${otherAccount}${unreadLinkPages()}`;
   const handoffNote = (state: string) => state === "pending" ? pendingHandoffNote() : stateMessage(state);
   // The binding chrome of step 4. One hero names the exact project being connected, one
@@ -437,7 +452,9 @@ export async function startConnect(): Promise<void> {
       text(id, tabLabel(key)); $(id).className = tabClass(key);
       $(id).setAttribute("aria-pressed", activeTab === key ? "true" : "false");
     }
-    text("secondary-summary", `Links (${sectionCount("links")}) & Connections (${sectionCount("connections")}) ▸`);
+    // A verb and the resulting state, so the control reads as the thing it does rather than
+    // as a status caption. aria-expanded beside it is set by layout, from the same flag.
+    text("secondary-summary", `${drawerOpen ? "Hide" : "Show"} links (${sectionCount("links")}) & connections (${sectionCount("connections")})`);
     const failed = linksUnavailable || connectionsUnavailable;
     $("secondary-toggle").className = failed ? "drawer-toggle failed" : "drawer-toggle";
     note("secondary-badge", !failed ? "" : linksUnavailable && connectionsUnavailable ? "Both listings failed to read" : linksUnavailable ? "Project link listing failed to read" : "Connection listing failed to read");
@@ -445,14 +462,42 @@ export async function startConnect(): Promise<void> {
     // Copy ID is offered inline right where that instruction is read, not only in the menu.
     show("copy-user-id-inline", availability() === "none" && !!signedInUserId);
   };
+  // Hidden is only ever allowed where there is nothing to act on, and a pending generation is
+  // an action. So whenever nothing is selectable, step 2 is promoted into its own focus card —
+  // rendered above step 4 in the markup — instead of leaving an open handoff dead-ended on
+  // "Nothing to authorize yet" with only Cancel pending connection, and instead of hiding the
+  // one unblocking click inside a collapsed listing. An open OAuth request is the exception:
+  // allowing or denying it is that page's own action, so step 3 stays primary. With no handoff
+  // open at all a pending generation is promoted exactly as it always was.
+  const promoteActivation = () => {
+    const oauthOpen = !$("oauth").hidden, handoffOpen = !$("handoff").hidden;
+    return pendingActivation !== undefined && !oauthOpen && (selectableLinks.size === 0 || !handoffOpen);
+  };
+  // One promoted card can name only one generation, so two or more pending generations with
+  // nothing selectable open the listing that holds every Activate this project link button.
+  // An open OAuth request is the same exception as above: deciding it is the action, so its
+  // card stays the whole screen. The latch applies that default once per occurrence: the
+  // human can still collapse it, and a listing that stops being in that state re-arms it.
+  let activationDrawer = false;
+  const openActivationDrawer = () => {
+    // Held exactly as guidance is: while refresh is still resolving its selectors the OAuth
+    // card is not shown yet, and a default taken from that half-read state would open the
+    // listing above a request this page is about to render.
+    if (guidanceHeld) return;
+    const oauthOpen = !$("oauth").hidden;
+    const needed = !oauthOpen && selectableLinks.size === 0 && counts.pending >= 2;
+    if (needed && !activationDrawer) drawerOpen = true;
+    activationDrawer = needed;
+  };
   // Workflow-first placement. Whatever the human opened renders as the one centred focus
   // card; the two listings collapse into a quiet drawer below it during a workflow and
   // become tabs when none is open. The stage widens only for those listings. Section
   // visibility for steps 3 and 4 is still owned by their authoritative reads, so this reads
   // it rather than deciding it.
   const layout = () => {
+    openActivationDrawer();
     const oauthOpen = !$("oauth").hidden, handoffOpen = !$("handoff").hidden;
-    const activateOpen = !oauthOpen && !handoffOpen && pendingActivation !== undefined;
+    const activateOpen = promoteActivation();
     show("activate-link", activateOpen);
     const workflow = oauthOpen || handoffOpen || activateOpen;
     show("secondary-toggle", workflow);
@@ -466,8 +511,28 @@ export async function startConnect(): Promise<void> {
     $("stage").className = !$("secondary").hidden && (workflow ? drawerOpen : true) ? "wide" : "";
     listingChrome();
   };
+  // Both Activate this project link controls — the promoted step 2 card and the per-card
+  // button inside 2. Project links — run through here, and each reports its outcome beside
+  // the control that was pressed. The one global status line lives at the very top of the
+  // page, so a refusal reported only there is invisible to someone reading a card inside the
+  // expanded listing, and the card itself only changes when the follow-up read succeeds:
+  // together that is what let a refused activation read as a dead button.
+  const runActivation = (link: Link, report: (message: string, failed: boolean) => void) => attempt(async turn => {
+    report(activatingNote, false);
+    try { await mutate("oauthAuthority:activateLink", { linkId: link.linkId, generation: link.generation }); }
+    catch { if (turn === generation) report(activationRefused, true); return; }
+    if (turn !== generation) return;
+    // The activation is recorded; only the read after it can still fail, and that is a
+    // different sentence because it must not be read as a refused activation.
+    try { await refresh(turn); if (turn === generation) report("", false); } catch { if (turn === generation) report(activationUnread, true); }
+  });
+  const reportActivation = (message: string, failed: boolean) => { $("activate-error").className = failed ? "callout failed" : "callout"; note("activate-error", message); };
   const renderActivation = () => {
     const link = pendingActivation; if (!link) return;
+    // Promoting step 2 above step 4 must not read as having lost the handoff: the card says
+    // the handoff is still open and that this one click loads it, reviewed, with nothing else
+    // to find. It never claims activation binds anything.
+    text("activate-sub", handoffState === "pending" ? `${activateDefaultSub} A project handoff is already open on this page: activating this link loads 4. Bind project immediately, which reads that exact connection for you and offers Authorize this exact project connection. Activating binds no project by itself.` : activateDefaultSub);
     note("activate-meta", cleanText(`${link.projectId} · Backend ${link.backendId} · Agent ${link.sourceCredentialId} (gen ${link.generation}) · Activate ${briefExpiry(link.activationExpiresAt)}`));
     kvGrid("activate-summary", [
       ["Project and backend", `${link.projectId} · ${link.backendId}`, { mono: true }],
@@ -478,6 +543,9 @@ export async function startConnect(): Promise<void> {
     scopeRows("activate-scopes", link.scopes);
     text("activate-details", display(link));
     ($("activate-exact") as HTMLDetailsElement).open = false;
+    // A read that succeeded replaces whatever an earlier attempt reported here, so a stale
+    // refusal cannot outlive the records it described.
+    reportActivation("", false);
   };
   // Guidance is derived from the link rows rendered so far, and Show more project links,
   // Reload project links and a failed page all move that. Rewriting every surface from one
@@ -503,7 +571,9 @@ export async function startConnect(): Promise<void> {
       // failed keeps its own withheld-Authorize note for the same reason.
       if (reviewed === undefined && !reviewFailure) {
         text("handoff-note", pendingHandoffNote());
-        if (selectable) badge("handoff-badge", "Reading the exact connection…", "info"); else badge("handoff-badge", "Nothing to authorize yet", "warn");
+        // A promoted step 2 is the reason step 4 has nothing yet, so the badge names that
+        // waiting state rather than reading as a dead end with only Cancel below it.
+        if (selectable) badge("handoff-badge", "Reading the exact connection…", "info"); else badge("handoff-badge", promoteActivation() ? "Waiting on step 2 activation" : "Nothing to authorize yet", "warn");
         if (!selectable) hideReview();
       }
       showPicker(selectableLinks.size >= 2);
@@ -515,7 +585,7 @@ export async function startConnect(): Promise<void> {
   const sectionNote = (key: Section, value: string) => { if (key === "links") { note("link-note", value); return; } connectionNote.textContent = value; connectionNote.hidden = !value; };
   const resetSection = (key: Section) => {
     cursors[key] = null; counts[key] = 0; footers[key].replaceChildren(); host(key).replaceChildren();
-    if (key === "links") { counts.usable = 0; pendingActivation = undefined; selectableLinks.clear(); $("project-choice").replaceChildren(); }
+    if (key === "links") { counts.usable = 0; counts.pending = 0; pendingActivation = undefined; selectableLinks.clear(); $("project-choice").replaceChildren(); }
     else { sectionNote("connections", ""); host(key).append(connectionNote); }
   };
   const attachFooter = (key: Section) => { host(key).append(footers[key]); };
@@ -540,6 +610,7 @@ export async function startConnect(): Promise<void> {
   function renderLink(link: PageLink, usable: boolean) {
     counts.links++;
     const activate = usable && !link.active;
+    const outcome = document.createElement("p"); outcome.className = "callout"; outcome.hidden = true;
     // The badge and the explanation both come from the server's recorded reason, so an
     // unusable generation says which fact withdrew it rather than sharing one line with
     // every other unusable generation.
@@ -551,10 +622,11 @@ export async function startConnect(): Promise<void> {
       // "active": true cannot be read here as current authority.
       meta: [`Backend ${link.backendId}`, `Agent access source ${link.sourceCredentialId}`, `In force now: ${link.inForce ? "yes" : "no"}`, link.active ? `Activation record: activated${link.inForce ? "" : " — a record, not current authority"}` : `Activate by ${expiryDescription(link.activationExpiresAt)}`, `Link access ends ${expiryDescription(link.expiresAt)}`],
       explanation: usable ? link.active ? "Active and selectable for an exact project connection; this listing alone is not proof of current authority." : "Pending activation: compare this exact generation with the owner receipt in your own protected terminal, then activate it." : unselectableNote(link.reason),
-      details: link, scopes: link.scopes,
-      action: activate ? { label: "Activate this project link", run: () => { void attempt(async turn => { await mutate("oauthAuthority:activateLink", { linkId: link.linkId, generation: link.generation }); if (turn === generation) await refresh(turn); }); } } : undefined,
+      details: link, scopes: link.scopes, outcome: activate ? outcome : undefined,
+      action: activate ? { label: "Activate this project link", primary: true, run: () => { void runActivation(link, (message, failed) => { outcome.className = failed ? "callout failed" : "callout"; outcome.textContent = message; outcome.hidden = !message; }); } } : undefined,
     });
     if (usable) counts.usable++;
+    if (activate) counts.pending++;
     if (activate && pendingActivation === undefined) pendingActivation = link;
     if (!usable || !link.active) return;
     selectableLinks.set(link.linkId, link);
@@ -812,7 +884,7 @@ export async function startConnect(): Promise<void> {
   // card in its changed shape beside a different name would misstate which account is at stake.
   $("username").oninput = () => { if (!ceremony) return; ceremony = undefined; resetSignin(); };
   $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); resetSignin(); busy(false); announce("Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
-  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
+  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activationDrawer = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("activate-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
   $("refresh").onclick = () => { void attempt(epoch => refresh(epoch, true)); };
   // Copying is local and reads only the displayed public identifier, so it stays outside
   // attempt and never claims a server outcome. It copies the exact full ID rather than the
@@ -872,7 +944,7 @@ export async function startConnect(): Promise<void> {
     }
   }); };
   $("return-client").onclick = () => { if (returnClientUrl) location.assign(returnClientUrl); };
-  $("activate-link-action").onclick = () => { void attempt(async turn => { const link = pendingActivation; if (!link) return; await mutate("oauthAuthority:activateLink", { linkId: link.linkId, generation: link.generation }); if (turn === generation) await refresh(turn); }); };
+  $("activate-link-action").onclick = () => { const link = pendingActivation; if (!link) return; void runActivation(link, reportActivation); };
   if (!window.isSecureContext || typeof PublicKeyCredential === "undefined") { announce("Passkeys require a supported secure browser. Open this exact HTTPS page in a browser that supports your authenticator; no sign-in is available here."); busy(true); return; }
   await auth.init();
   if (auth.getSnapshot().isAuthenticated) await attempt(epoch => refresh(epoch));
