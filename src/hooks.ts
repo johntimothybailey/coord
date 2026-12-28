@@ -3,6 +3,7 @@ import { canonicalJson } from "./canonical.js";
 import { buildContext, type ContextSource } from "./context.js";
 import { CoordError, DEFAULTS, boundedMcpClientInfo, type Harness, type RunIdentity } from "./protocol.js";
 import type { CoordBackend, RunConnection } from "./mcp.js";
+import { IDEA_FILING_INSTRUCTIONS, RUNTIME_IDEA_HANDOFF } from "./idea-filing.js";
 
 export function backendFailure(error: unknown): CoordError {
   if (error instanceof CoordError) return error;
@@ -36,7 +37,7 @@ function observations(response: Record<string, unknown>, run: Record<string, unk
   return local || connection || spawned ? { ...(local ? { clientObservation: local } : {}), ...(connection ? { connectionClientObservation: connection } : {}), ...(spawned ? { supervisorObservation: spawned } : {}) } : undefined;
 }
 export interface CheckInOffer { observations?: ReturnType<typeof observations>; text: string; messageIds: string[]; blocked: boolean }
-export function renderCheckIn(value: unknown, identity: RunIdentity): CheckInOffer {
+export function renderCheckIn(value: unknown, identity: RunIdentity, maxBytes: number = DEFAULTS.updateBytes): CheckInOffer {
   const response = record(value), task = record(response.task), run = record(response.run);
   if (task.id !== identity.taskId || task.epoch !== identity.epoch || run.id !== identity.runId || run.epoch !== identity.epoch || run.goalRevision !== identity.goalRevision || !Array.isArray(response.messages) || typeof response.complete !== "boolean") throw new CoordError("STALE_EPOCH", "Check-in identity or coverage differs from the admitted run");
   let blocked = !response.complete || response.conflictBlocked === true;
@@ -61,14 +62,14 @@ export function renderCheckIn(value: unknown, identity: RunIdentity): CheckInOff
     if (message.recipientEpoch === identity.epoch && !requiresExpansion) pending.push(message.id);
   }
   const warning = "Coord editing/publication blocked: unresolved conflict or incomplete check-in coverage. Use Coord MCP for details.\n";
-  const context = buildContext(sources, { mode: "update", maxBytes: DEFAULTS.updateBytes - Buffer.byteLength(warning, "utf8") });
+  const context = buildContext(sources, { mode: "update", maxBytes: maxBytes - Buffer.byteLength(warning, "utf8") });
   const messageIds = pending.filter(id => context.included.includes(id));
   blocked ||= context.omitted.length > 0;
   return { text: `${blocked ? warning : ""}${context.text}`, messageIds, blocked, observations: observations(response, run) };
 }
 
-export async function fetchCheckIn(run: RunConnection): Promise<CheckInOffer> {
-  return renderCheckIn(await run.client.query("tasks:checkIn", { ...run.identity }), run.identity);
+export async function fetchCheckIn(run: RunConnection, maxBytes?: number): Promise<CheckInOffer> {
+  return renderCheckIn(await run.client.query("tasks:checkIn", { ...run.identity }), run.identity, maxBytes);
 }
 
 export async function recordOffer(client: CoordBackend, identity: RunIdentity, messageIds: readonly string[]): Promise<void> {
@@ -80,17 +81,19 @@ export async function runCoordHook(options: HookOptions): Promise<Record<string,
   const events = options.harness === "antigravity" ? ["SessionStart", "PreInvocation", "PreToolUse"] : ["SessionStart", "PreToolUse"];
   if (!events.includes(options.event)) throw new CoordError("INVALID_INPUT", "Unsupported Coord hook event");
   let text = "Coord session is not registered. Use the Coord skill and register an approved task before substantive modification. Advisory reads and proposals remain available.";
+  const startupGuidance = options.event === "SessionStart" ? `\n\n${options.run ? RUNTIME_IDEA_HANDOFF : IDEA_FILING_INSTRUCTIONS}` : "";
   let blocked = false;
   const input = record(options.input ?? {});
   const tool = options.harness === "antigravity" ? input.toolCall && record(input.toolCall).name : input.tool_name;
   const nativeMutation = typeof tool !== "string" || /^(Bash|apply_patch|Edit|Write|NotebookEdit|run_command|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$/.test(tool);
   if (options.run) {
     try {
-      const offer = await fetchCheckIn(options.run);
+      const offer = await fetchCheckIn(options.run, DEFAULTS.updateBytes - Buffer.byteLength(startupGuidance));
       await recordOffer(options.run.client, options.run.identity, offer.messageIds);
       text = offer.text; blocked = offer.blocked;
     } catch (error) { const failure = backendFailure(error); text = `${failure.code}: ${failure.message}. Stop run-scoped edits and publication; read-only diagnostics remain available.`; blocked = true; }
   } else if (options.event === "PreToolUse") blocked = nativeMutation;
+  text += startupGuidance;
   // Keep diagnostic and conflict-resolution tools usable while disputed edits are blocked.
   const deny = blocked && nativeMutation;
   if (options.harness !== "antigravity") return { hookSpecificOutput: { hookEventName: options.event, additionalContext: text, ...(options.event === "PreToolUse" && deny ? { permissionDecision: "deny", permissionDecisionReason: text } : {}) } };

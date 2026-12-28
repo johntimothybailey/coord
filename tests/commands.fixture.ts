@@ -16,6 +16,7 @@ import * as scans from "../convex/scans.js";
 import * as publications from "../convex/publications.js";
 import * as dispatch from "../convex/dispatch.js";
 import * as memories from "../convex/memories.js";
+import * as ideas from "../convex/ideas.js";
 import { BackendFixture } from "./backend.fixture.js";
 import { git, gitText, captureDigest } from "../src/checkpoint.js";
 import { credentialKey, parseConfig } from "../src/config.js";
@@ -83,7 +84,7 @@ else if(route.includes('?'))console.log(JSON.stringify([all]));else console.log(
   await writeFile(join(credentialDir, `${credentialKey(config.backendId, config.backendUrl)}.json`), JSON.stringify({ schemaVersion: 1, backendId: config.backendId, backendUrl: config.backendUrl, role: "agent", memberId: "agent", projectIds: [config.projectId], expiresAt, token: agentToken }), { mode: 0o600 });
   await writeFile(join(home, ".config/coord/workspaces.json"), JSON.stringify({ schemaVersion: 1, workspaces: [{ ...config, root: repo, commonGitDir, approvalReceipt: "fixture-only-routing-no-human-proof" }] }), { mode: 0o600 });
   for (const [role, token] of [["artifact_verifier", verifierToken], ["supervisor", supervisorToken]] as const) await writeFile(role === "artifact_verifier" ? runtime.verifierCredentialFile : runtime.supervisorCredentialFile!, JSON.stringify({ schemaVersion: 1, backendId: config.backendId, backendUrl: config.backendUrl, role, memberId: "agent", machineId: runtime.machineId, projectIds: [config.projectId], expiresAt, token }), { mode: 0o600 });
-  const modules = { auth, projects, goals, tasks, machines, lifecycle, checkpoints, scans, publications, dispatch, memories };
+  const modules = { auth, projects, goals, tasks, machines, lifecycle, checkpoints, scans, publications, dispatch, memories, ideas };
   const calls: Array<{ path: string; args: Record<string, unknown> }> = [];
   let loseOnce: string | undefined;
   let offline = false;

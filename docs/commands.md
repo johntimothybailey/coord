@@ -49,6 +49,12 @@ Repository provenance is a declaration: the backend validates its shape, project
 
 Reuse the same request ID and exact inputs after a lost reply. Conflicting payloads or an already-used memory ID are refused. An exact retry reads the current rule state; it cannot resurrect a rule that was approved or otherwise changed, and its `proposal_only` receipt grants no authority. Inspect and fully expand the proposed rule, then request the separate human approval below. Cleanup-only sessions cannot propose. No new human unlock or execution qualification is required for this advisory proposal.
 
+## Filing project ideas
+
+The native advisory `coord mcp` connection offers `coord_file_idea` with two text fields, `idea` and `why`, each up to 2,048 UTF-8 bytes. The trusted workspace connection selects the backend and project, and the project agent credential identifies the filer. A successful call returns an idea ID and project ID. Separate calls may file identical text. Check the receipt before reporting success, and report an uncertain outcome without blindly retrying.
+
+Filing records an idea for later. Connect OAuth and participating runtime sessions do not offer this tool. A subagent without filing capability passes the unfiled idea to its coordinator.
+
 ## Conversational rule approval requests
 
 Ask “approve this proposed rule,” “check that approval request,” or “cancel that approval request.” After completing the exact rule/provenance review, the skill prepares a durable handoff through these scoped tools:
