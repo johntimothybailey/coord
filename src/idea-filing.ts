@@ -1,4 +1,5 @@
 export const IDEA_TEXT_BYTES = 2048;
+export const RUNTIME_IDEA_HANDOFF = "If you notice an idea and have nobody to ask, pass the unfiled idea and its factual reason to your coordinator in one line, then continue the admitted work when authorized.";
 
 export const IDEA_FILING_INSTRUCTIONS = `Use coord_file_idea on the current project only when the connection has filing capability.
 

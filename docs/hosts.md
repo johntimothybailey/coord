@@ -96,7 +96,9 @@ Codex startup supplies fixed nonsecret MCP command arguments for the protected r
 
 Sources: [OpenAI plugin packaging](https://developers.openai.com/plugins/build/plugins), [Codex hooks](https://learn.chatgpt.com/docs/hooks), [Antigravity plugin format](https://antigravity.google/docs/build-plugins), [Antigravity hooks](https://antigravity.google/docs/hooks/), [Antigravity headless mode](https://antigravity.google/docs/cli/headless/). Consult these alongside the installed CLI help before changing arguments or manifests.
 
-Plain `coord mcp` is advisory read/propose only; it cannot mint a manual registration or renew an execution by accepting model-supplied host qualification. Participating sessions enter through qualified resume/daemon startup and use the protected runtime bridge. Host identity and evidence are derived and revalidated by that trusted path, never asserted by tool arguments.
+Plain `coord mcp` supports advisory reads, proposals and [project idea filing](commands.md#filing-project-ideas) with the native project agent credential. Manual registration and execution renewal require trusted participating startup. Qualified resume or daemon startup uses the protected runtime bridge, which derives and revalidates host identity and evidence.
+
+Idea filing is unavailable through the participating runtime bridge and Connect OAuth. The initial runtime briefing and SessionStart hook tell workers with nobody to ask to give their coordinator the unfiled idea and its factual reason, then continue the admitted work.
 
 ## Passkey-backed human rule approval
 

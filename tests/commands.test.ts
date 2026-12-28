@@ -91,6 +91,9 @@ test("T6/T20 default parsed resume actually starts a fresh fixture harness with 
     assert.equal(started.cwd, result.path);
     assert.deepEqual(started.argv.slice(started.argv.indexOf("exec"), started.argv.indexOf("exec") + 5), ["exec", "--json", "--sandbox", "workspace-write", "--"]);
     assert.match(started.argv.at(-1)!, /fixture validation/);
+    const briefing = JSON.parse(started.argv.at(-1)!) as { instructions: string };
+    assert.match(briefing.instructions, /nobody to ask, pass the unfiled idea and its factual reason to your coordinator in one line, then continue the admitted work/);
+    assert.doesNotMatch(briefing.instructions, /coord_file_idea/);
     assert.ok(started.environmentNames.includes("COORD_SESSION_ID"));
     assert.ok(!started.environmentNames.some(name => /(?:API_KEY|AUTH_TOKEN|SUPERVISOR|APPROVER|VERIFIER|CONVEX|GH_TOKEN|GITHUB_TOKEN)/i.test(name)));
     assert.equal(f.backend.find("tasks", "task").ownerRunId, undefined);

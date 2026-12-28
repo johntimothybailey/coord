@@ -23,6 +23,7 @@ import type { CapabilityEvidence, CapabilityKey, LaunchReceipt } from "./protoco
 import { LaunchJournalStore, recordExitAndRelease, startLaunch } from "./launch.js";
 import { createLaunchSupervisor, readNativeBootId } from "./supervisor.js";
 import { startDaemon } from "./daemon.js";
+import { RUNTIME_IDEA_HANDOFF } from "./idea-filing.js";
 import type { DispatchCandidate, DispatchSnapshot } from "./daemon.js";
 import { codexAdapter } from "./adapters/codex.js";
 import { harnessAdapter } from "./adapters/registry.js";
@@ -292,7 +293,10 @@ async function resume(ctx: Context, taskId: string, sessionId: string, checkpoin
 interface ApprovedRules { complete: boolean; rules: { content: string; approvedHash?: string; hash: string; approvedBy?: string }[]; }
 function composeBriefing(input: { identity: RunIdentity; task: string; goal: string; rules: ApprovedRules; progress: unknown; checkpoint: unknown; inputs: DependencyInput[]; replan: boolean }): string {
   if (!input.rules.complete || !Array.isArray(input.rules.rules) || input.rules.rules.some(rule => typeof rule.content !== "string" || !rule.approvedBy || rule.hash !== rule.approvedHash)) throw new CoordError("COVERAGE_INCOMPLETE", "Fresh harness requires complete current approved rules");
-  const prompt = canonicalJson({ instructions: input.replan ? "READ-ONLY REPLANNING: inspect evidence and return an in-scope revised proposal or blocked/failed decision through Coord. Native code edits, implementation, checkpoint/PR publication, approval, merge, deploy and scope expansion are forbidden." : "Continue only this admitted Coord task. Check in through the installed participating integration before edits. Do not approve, merge, deploy or widen scope. Uncaptured source progress was not restored. Consume only the pinned dependency artifact IDs and prefetched exact Git commits, never substitute a neighboring task's latest pointer or auto-merge an input.", rules: input.rules.rules.map(rule => rule.content), identity: input.identity, task: input.task, goal: input.goal, dependencies: input.inputs, progress: input.progress, checkpoint: input.checkpoint });
+  const instructions = input.replan
+    ? "READ-ONLY REPLANNING: inspect evidence and return an in-scope revised proposal or blocked/failed decision through Coord. Native code edits, implementation, checkpoint/PR publication, approval, merge, deploy and scope expansion are forbidden."
+    : "Continue only this admitted Coord task. Check in through the installed participating integration before edits. Do not approve, merge, deploy or widen scope. Uncaptured source progress was not restored. Consume only the pinned dependency artifact IDs and prefetched exact Git commits, never substitute a neighboring task's latest pointer or auto-merge an input.";
+  const prompt = canonicalJson({ instructions: `${instructions}\n\n${RUNTIME_IDEA_HANDOFF}`, rules: input.rules.rules.map(rule => rule.content), identity: input.identity, task: input.task, goal: input.goal, dependencies: input.inputs, progress: input.progress, checkpoint: input.checkpoint });
   if (Buffer.byteLength(prompt) > 12 * 1024) throw new CoordError("COVERAGE_INCOMPLETE", "Mandatory fresh-session briefing exceeds supported bound");
   return prompt;
 }
