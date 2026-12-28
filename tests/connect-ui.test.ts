@@ -12,10 +12,18 @@ class Element {
   textContent = ""; open = false; hidden = false; disabled = false; value = ""; className = ""; type = ""; children: Element[] = [];
   attributes = new Map<string, string>();
   parent?: Element;
+  // Only the elements scraped out of connectHtml are in the rendered document to begin with;
+  // everything else reaches it by being appended under one of them.
+  rooted = false;
   onclick?: () => void; onchange?: () => void; oninput?: () => void; onsubmit?: (event: { preventDefault(): void }) => void;
   constructor(readonly tag: string) {}
   append(child: Element) { child.parent?.detach(child); child.parent = this; this.children.push(child); if (this.tag === "select" && !this.value) this.value = child.value; }
   detach(child: Element) { const index = this.children.indexOf(child); if (index >= 0) this.children.splice(index, 1); }
+  // Node.isConnected: true when the root of this node's own tree is in the document. A
+  // replaceChildren() on a host therefore disconnects that whole subtree, not just the
+  // child it detached, which is exactly what a browser reports and exactly the state a
+  // re-rendered record card leaves its outcome line in.
+  get isConnected(): boolean { let node: Element = this; while (node.parent) node = node.parent; return node.rooted; }
   replaceChildren() { for (const child of this.children) child.parent = undefined; this.children = []; this.value = ""; }
   setAttribute(name: string, value: string) { if (name === "disabled") { this.disabled = true; return; } this.attributes.set(name, value); }
   removeAttribute(name: string) { if (name === "disabled") this.disabled = false; else this.attributes.delete(name); }
@@ -44,7 +52,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
-  for (const match of connectHtml.matchAll(/<(\w+)[^>]*\bid="([^"]+)"([^>]*)>/g)) { const element = new Element(match[1]!); element.hidden = match[3]!.includes("hidden"); elements.set(match[2]!, element); all.push(element); }
+  for (const match of connectHtml.matchAll(/<(\w+)[^>]*\bid="([^"]+)"([^>]*)>/g)) { const element = new Element(match[1]!); element.hidden = match[3]!.includes("hidden"); element.rooted = true; elements.set(match[2]!, element); all.push(element); }
   // The scrape above is flat, so static markup nesting is reconstructed from connectHtml
   // itself. Without it, asserting that a badge is "visible" would only read its own hidden
   // flag and would pass while an ancestor is not rendered at all — exactly the case for
@@ -68,7 +76,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   // Page rows always carry an explicit selectability verdict; links classify on it alone.
   const link = { linkId: "link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, selectable: true };
   const connection = { connectionId: "connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
-  let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false;
+  let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false, failActivate = false, failRequest = false;
   // The native prompt is the only step no fixture can perform, so both of its real-world
   // refusals are armable here: one refusal with an exact DOMException-shaped name (consumed
   // once, so the retry after it reaches the authenticator), and one prompt held open until
@@ -127,7 +135,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       // comes from the page queries now, so this is where a broken section originates.
       case "connect:linkPage": { if (failPage === "links") throw new Error("Synthetic listing failure"); const page = pageOf("links", args.cursor); value = options.listing?.malformed === "links" ? { links: "unavailable", complete: true, nextCursor: null } : { links: page.rows, complete: page.complete, nextCursor: page.nextCursor }; break; }
       case "connect:connectionPage": { if (failPage === "connections") throw new Error("Synthetic listing failure"); const page = pageOf("connections", args.cursor); value = options.listing?.malformed === "connections" ? { connections: "unavailable", complete: true, nextCursor: null } : { connections: page.rows, complete: page.complete, nextCursor: page.nextCursor }; break; }
-      case "oauthAuthority:activateLink": link.active = true; for (const page of options.listing?.links ?? []) for (const row of page) if (row.linkId === args.linkId) row.active = true; value = { active: true }; break;
+      case "oauthAuthority:activateLink": if (failActivate) throw new Error("Synthetic refused activation"); link.active = true; for (const page of options.listing?.links ?? []) for (const row of page) if (row.linkId === args.linkId) row.active = true; value = { active: true }; break;
       // Revocation marks the exact record the caller named, as the backend does, and deletes
       // nothing: a revoked connection stays listed as a tombstone on the next page read.
       case "oauthAuthority:revokeConnection": { if (args.connectionId === connection.connectionId) connection.revoked = true; for (const page of options.listing?.connections ?? []) for (const row of page) if (row.connectionId === args.connectionId) row.revoked = true; value = { revoked: true }; break; }
@@ -139,13 +147,24 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       case "connect:cancel": state = "cancelled"; value = { state }; break;
       // authRequest "absent" is the unavailable/expired selector; any other value is the
       // authoritative status this page must report rather than assume.
-      case "mcpConsent:getAuthRequest": value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: options.clientName ?? "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
+      case "mcpConsent:getAuthRequest": if (failRequest) throw new Error("Synthetic refused consent read"); value = options.authRequest === "absent" ? null : { kind: "redirect", clientId: "client", clientName: options.clientName ?? "<img src=untrusted> declared client", redirectUri: "http://127.0.0.1:1234/callback", scopes: ["coord:read"], status: options.authRequest ?? "pending" }; break;
       case "mcpConsent:authorize": value = { redirectUrl: "http://127.0.0.1:1234/callback?code=private-code-canary&state=private-state-canary" }; break;
       default: throw new Error("Unexpected fixture RPC " + payload.path);
     }
     return Response.json({ status: "success", value, logLines: [] });
   });
   const get = (id: string) => elements.get(id)!;
+  // A real browser dispatches no click at all to a disabled control, and none to one whose
+  // section is not rendered, so neither does this. Calling onclick directly is exactly what
+  // let a dead or unreachable button pass: every click that models a human reaching for a
+  // control goes through here.
+  const clickable = (target: Element | string) => {
+    const element = typeof target === "string" ? get(target) : target;
+    assert.equal(element.disabled, false, `${typeof target === "string" ? target : element.textContent} is disabled, so a browser would deliver no click`);
+    assert.equal(visible(element), true, `${typeof target === "string" ? target : element.textContent} is not on screen`);
+    return element;
+  };
+  const click = (target: Element | string) => { clickable(target).onclick!(); };
   // Visible means actually rendered: the element's own hidden flag and every ancestor's,
   // following real parents for dynamically created nodes and connectHtml's nesting for the
   // static ones.
@@ -161,7 +180,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   // as existing and two for a brand-new one, so every test that only needs an account signed
   // in says so once here instead of hard-coding a click count it does not care about.
   const signIn = async (username: string) => { get("username").value = username; get("username").oninput!(); await submit(); if (!options.existing) await submit(); };
-  return { get, visible, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, failNative(name: string) { nativeFailure = name; }, holdNative(value: boolean) { nativeHold = value; }, submit, signIn, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
+  return { get, visible, click, clickable, calls, storage, navigation, history, all, missing, link, connection, copied, get nativeCalls() { return nativeCalls; }, setState(value: string) { state = value; }, setFailPage(value: Section | null) { failPage = value; }, setFailStatus(value: boolean) { failStatus = value; }, setFailActivate(value: boolean) { failActivate = value; }, setFailRequest(value: boolean) { failRequest = value; }, failNative(name: string) { nativeFailure = name; }, holdNative(value: boolean) { nativeHold = value; }, submit, signIn, restore() { for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name); } };
 }
 
 test("Connect routes derive public origins, preserve security headers and version fixed assets without changing approval routes", async () => {
@@ -938,7 +957,7 @@ test("the page keeps every numbered Connect step that host chat guidance names a
   // Workflow first: the account strip, the one status line and the idle step line precede the
   // focus cards, and both listings come last so an open approval is never pushed below the fold.
   const order = (id: string) => { const index = connectHtml.indexOf(`id="${id}"`); assert.notEqual(index, -1, id); return index; };
-  for (const [before, after] of [["identity", "status"], ["status", "step-progress"], ["step-progress", "signin"], ["signin", "oauth"], ["oauth", "handoff"], ["handoff", "activate-link"], ["activate-link", "secondary"]] as const) assert.ok(order(before) < order(after), `${before} precedes ${after}`);
+  for (const [before, after] of [["identity", "status"], ["status", "step-progress"], ["step-progress", "signin"], ["signin", "activate-link"], ["activate-link", "oauth"], ["oauth", "handoff"], ["handoff", "secondary"]] as const) assert.ok(order(before) < order(after), `${before} precedes ${after}`);
 });
 
 test("the Account popover is the only identity chrome and holds the exact ID with Copy ID, Refresh and Sign out", () => {
@@ -1075,7 +1094,7 @@ test("the pending handoff note names the exact next click for each link availabi
   const f = await browser("?handoff=" + "d".repeat(64));
   try {
     await f.signIn("pending-link");
-    assert.match(f.get("handoff-note").textContent, /not active yet. Choose Activate this project link under 2. Project links/);
+    assert.match(f.get("handoff-note").textContent, /not active yet. Choose Activate this project link in 2. Activate project link above/);
     assert.equal(f.get("complete").hidden, true, "an inactive link leaves nothing to authorize");
     control(f.get("links"), "Activate this project link")!.onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
     // Activation makes exactly one link selectable, so step 4 reviews it without a click and
@@ -1217,7 +1236,7 @@ test("a failed link page withdraws the project controls and never leaves a note 
     // rather than as a zero count it never read.
     assert.equal(f.visible("secondary-badge"), true);
     assert.match(f.get("secondary-badge").textContent, /Project link listing failed to read/);
-    assert.match(f.get("secondary-summary").textContent, /Links \(unavailable\) & Connections \(1\)/);
+    assert.match(f.get("secondary-summary").textContent, /^Hide links \(unavailable\) & connections \(1\)$/);
     // Recovery re-reads page one, and the restored link is reviewed again automatically.
     f.setFailPage(null);
     control(f.get("links"), "Reload project links")!.onclick!();
@@ -1439,6 +1458,330 @@ test("line and paragraph separators are escaped in sentences and in exact record
   } finally { f.restore(); }
 });
 
+// Defect 7, caught live on dev:merry-mule-385: a pending generation with nothing selectable
+// left an open handoff focused on 4. Bind project with "Nothing to authorize yet" and only
+// Cancel pending connection in the card, while the one unblocking Activate this project link
+// button sat inside a collapsed listing below it. Hidden is only allowed where there is
+// nothing to act on, so these three tests pin the promoted card, the never-collapsed
+// multi-generation listing, and the one case that may still stay collapsed.
+const pendingRow = (linkId: string, generation: number) => ({ linkId, generation, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, inForce: false, revoked: false, expired: false, reason: null, selectable: true });
+
+test("a pending generation blocking an open handoff promotes step 2 above the fold and activating it advances straight to step 4", async () => {
+  const f = await browser("?handoff=" + "b7".repeat(32), { existing: true });
+  try {
+    await f.signIn("promoted-activation");
+    // The one actionable control is rendered, and it is rendered outside the collapsed
+    // listing: the drawer copy of the same button is still not on screen, which is exactly
+    // the state that used to be the only way to reach it.
+    assert.equal(f.visible("activate-link"), true);
+    assert.equal(f.visible("activate-link-action"), true);
+    assert.equal(f.get("links-panel").hidden, true);
+    assert.equal(f.visible("links"), false);
+    assert.equal(f.visible(control(f.get("links"), "Activate this project link")!), false);
+    // Above the fold means above step 4 in the markup the browser lays out, not merely visible.
+    assert.ok(connectHtml.indexOf('id="activate-link"') < connectHtml.indexOf('id="handoff"'));
+    assert.ok(connectHtml.indexOf('id="handoff"') < connectHtml.indexOf('id="secondary"'));
+    // Step 4 is not a dead end behind it: it keeps the live handoff, says what it is waiting
+    // for, and still offers the cancellation it always did.
+    assert.equal(f.visible("handoff"), true);
+    assert.equal(f.get("handoff-badge").textContent, "Waiting on step 2 activation");
+    assert.equal(f.get("complete").hidden, true, "nothing is authorizable until the link is active");
+    assert.equal(f.visible("cancel"), true); assert.equal(f.visible("cancel-zone"), true);
+    assert.match(f.get("handoff-note").textContent, /Choose Activate this project link in 2. Activate project link above/);
+    assert.doesNotMatch(f.get("handoff-note").textContent, /under 2. Project links/);
+    // The promoted card says where that one click leads, so nothing reads as a lost handoff.
+    assert.match(f.get("activate-sub").textContent, /A project handoff is already open on this page/);
+    assert.match(f.get("activate-sub").textContent, /activating this link loads 4. Bind project immediately/);
+    assert.match(f.get("activate-sub").textContent, /Activating binds no project by itself/);
+    assert.equal(f.calls.some(call => call.path === "connect:review"), false, "nothing is reviewed while no link is selectable");
+    // One click: activation refreshes identity and links and lands on the reviewed step 4,
+    // with Authorize ready and no second control to find and no drawer to open.
+    f.get("activate-link-action").onclick!();
+    await until(() => !f.get("complete").hidden && !f.get("refresh").disabled);
+    assert.deepEqual(f.calls.filter(call => call.path === "oauthAuthority:activateLink").map(call => call.args), [{ linkId: "link", generation: 1 }]);
+    assert.equal(f.visible("complete"), true);
+    assert.equal(f.get("handoff-badge").textContent, "Exact connection reviewed");
+    assert.match(f.get("handoff-note").textContent, /Compare the project, backend, agent access source and absolute deadline, then choose Authorize this exact project connection/);
+    assert.equal(f.get("activate-link").hidden, true, "an activated generation retires its promoted card");
+    assert.equal(f.get("links-panel").hidden, true, "no drawer had to be opened");
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args), [{ handoffId: "b7".repeat(32), linkId: "link", generation: 1 }]);
+  } finally { f.restore(); }
+  // Cancelling from the promoted state is unchanged, and the activation it did not touch is
+  // still an action, so step 2 stays promoted beside the calm cancelled card.
+  const cancelled = await browser("?handoff=" + "b8".repeat(32), { existing: true });
+  try {
+    await cancelled.signIn("promoted-cancel");
+    assert.equal(cancelled.visible("activate-link"), true);
+    cancelled.get("cancel").onclick!();
+    await until(() => cancelled.get("handoff-note").textContent.includes("cancelled") && !cancelled.get("refresh").disabled);
+    assert.equal(cancelled.get("handoff-badge").textContent, "Cancelled");
+    assert.equal(cancelled.get("handoff").className, "focus-card calm");
+    assert.equal(cancelled.visible("cancel-zone"), false);
+    assert.equal(cancelled.visible("activate-link"), true, "a pending generation is still an action after a cancellation");
+    assert.equal(cancelled.get("activate-sub").textContent, "An owner installed this exact link for your account. Compare it with the receipt in your own protected terminal, then activate it.");
+    assert.equal(cancelled.calls.some(call => call.path === "connect:complete"), false);
+  } finally { cancelled.restore(); }
+});
+
+// Defect 7, second half: on dev:merry-mule-385 the human expanded the listing, pressed
+// Activate this project link inside the generation-1 card and nothing happened. The control
+// was a faint text link indistinguishable from the Exact record selectors disclosure under
+// it, and its only failure surface was the one global status line at the very top of the
+// page — the card itself never changes unless the read after the mutation also succeeds, so
+// a refused or unreachable activation is indistinguishable from a dead button. The suite
+// could not catch either: it called onclick directly, so it never modelled a disabled or
+// off-screen control, and it asserted no visible outcome for a refusal.
+test("a card's one action renders as an Athena Ocean primary button, never as a text link beside its disclosure", async () => {
+  // The screenshot defect: Activate this project link was a .mini text link, visually
+  // identical to the Exact record selectors and limits disclosure under it. It is now the
+  // same primary fill, border and shadow as every other primary action, sized for a record
+  // row rather than stretched across it, and full width on a phone.
+  assert.match(connectCss, /\.card-action\{flex:none;font-size:13px;padding:9px 16px;border-radius:10px\}/);
+  assert.match(connectCss.slice(connectCss.indexOf("@media(max-width:620px)")), /\.card-action\{width:100%\}/);
+  const f = await browser("", { existing: true });
+  try {
+    await f.signIn("card-action-styling");
+    f.click("secondary-toggle");
+    const button = f.clickable(control(f.get("links"), "Activate this project link")!);
+    assert.equal(button.className, "btn btn-primary card-action", "a card's one action is not a text link");
+    assert.notEqual(button.className, "mini");
+    assert.equal(button.type, "button");
+    // A destructive or incidental control is deliberately not promoted with it.
+    assert.equal(control(f.get("connection-list"), "Disconnect this exact connection")!.className, "mini");
+    assert.ok(connectHtml.includes('<button id="copy-user-id-inline" type="button" class="quiet-link" hidden>Copy ID</button>'));
+  } finally { f.restore(); }
+});
+
+test("a per-card activation always reports its own outcome in the card that was pressed", async () => {
+  // A refused activation is reported inside the very card that was pressed, with the button
+  // still live for a retry and nothing claiming the generation was activated.
+  const refused = await browser("?handoff=" + "a8".repeat(32), { existing: true });
+  try {
+    await refused.signIn("card-activate-refused");
+    refused.click("secondary-toggle");
+    refused.setFailActivate(true);
+    const button = refused.clickable(control(refused.get("links"), "Activate this project link")!);
+    refused.click(button);
+    await until(() => !refused.get("refresh").disabled);
+    const card = cards(refused.get("links"))[0]!;
+    const failure = descend(card).find(child => child.className === "callout failed");
+    assert.ok(failure && !failure.hidden, "the refusal is reported in the card that was pressed");
+    assert.equal(refused.visible(failure!), true);
+    // Announced, not just drawn: a screen reader hears the outcome of the button it pressed,
+    // exactly as #activate-error and every other message surface on this page already does.
+    assert.equal(failure!.attributes.get("role"), "status");
+    assert.equal(failure!.attributes.get("aria-live"), "polite");
+    assert.match(failure!.textContent, /refused or could not be reached/);
+    assert.match(failure!.textContent, /no project permission is confirmed/);
+    assert.match(failure!.textContent, /A submitted request may still have completed/);
+    assert.match(failure!.textContent, /choose Refresh in the account menu to read authoritative status/);
+    assert.doesNotMatch(failure!.textContent, /was activated|is now active|Activated/);
+    // Nothing moved on: the row is still pending, step 4 still has nothing to authorize, and
+    // the button is neither disabled nor removed, so the retry the note names really exists.
+    assert.equal(badgeOf(card)[0], "Pending activation");
+    assert.equal(refused.get("complete").hidden, true);
+    assert.equal(refused.calls.some(call => call.path === "connect:review"), false);
+    refused.clickable(control(refused.get("links"), "Activate this project link")!);
+    // Recovery through that same button once the refusal stops: the card updates and the
+    // failure line is gone with the row that carried it.
+    refused.setFailActivate(false);
+    refused.click(control(refused.get("links"), "Activate this project link")!);
+    await until(() => refused.link.active && !refused.get("refresh").disabled);
+    assert.equal(badgeOf(cards(refused.get("links"))[0]!)[0], "Active");
+    assert.equal(descend(cards(refused.get("links"))[0]!).some(child => child.className === "callout failed"), false);
+  } finally { refused.restore(); }
+  const f = await browser("?handoff=" + "a9".repeat(32), { existing: true });
+  try {
+    await f.signIn("card-activate");
+    // Reached exactly as the human reached it: the pending generation blocks the handoff, so
+    // step 2 is promoted, and the same button is also inside the listing one click below.
+    assert.equal(f.visible("activate-link"), true);
+    assert.equal(f.visible(control(f.get("links"), "Activate this project link")!), false);
+    f.click("secondary-toggle");
+    const button = f.clickable(control(f.get("links"), "Activate this project link")!);
+    // The click reaches the mutation with the exact selectors of that card's own row, and
+    // the listing really changes: the card becomes Active and offers no second activation.
+    f.click(button);
+    await until(() => f.link.active && !f.get("refresh").disabled);
+    assert.deepEqual(f.calls.filter(call => call.path === "oauthAuthority:activateLink").map(call => call.args), [{ linkId: "link", generation: 1 }]);
+    assert.equal(badgeOf(cards(f.get("links"))[0]!)[0], "Active");
+    assert.equal(control(f.get("links"), "Activate this project link"), undefined);
+    assert.equal(f.get("activate-link").hidden, true);
+    // With a handoff loaded, that one click also lands on the reviewed step 4.
+    await until(() => !f.get("complete").hidden);
+    assert.equal(f.get("handoff-badge").textContent, "Exact connection reviewed");
+    assert.equal(f.visible("complete"), true);
+  } finally { f.restore(); }
+  // The promoted step 2 card reports the same refusal in its own callout, beside its own
+  // button, rather than only in the status line above it.
+  const promoted = await browser("?handoff=" + "a7".repeat(32), { existing: true });
+  try {
+    await promoted.signIn("promoted-activate-refused");
+    promoted.setFailActivate(true);
+    promoted.click("activate-link-action");
+    await until(() => !promoted.get("refresh").disabled);
+    assert.equal(promoted.visible("activate-error"), true);
+    assert.match(promoted.get("activate-error").textContent, /refused or could not be reached/);
+    assert.equal(promoted.get("activate-error").className, "callout failed");
+    assert.equal(promoted.visible("activate-link"), true, "the card and its button stay for the retry");
+    promoted.setFailActivate(false);
+    promoted.click("activate-link-action");
+    await until(() => promoted.link.active && !promoted.get("refresh").disabled);
+    assert.equal(promoted.get("activate-link").hidden, true);
+    assert.equal(promoted.get("activate-error").textContent, "", "a successful read retires the earlier refusal");
+  } finally { promoted.restore(); }
+});
+
+test("a post-activation read failure that outlives its card is reported in the status line instead of vanishing", async () => {
+  // Round 2, verifier Finding 1: the listing reloads before the rest of a refresh runs, so a
+  // throw after that reload — reachable only through the step 3 consent read — writes to a
+  // card the document has already replaced. That outcome used to reach no surface at all,
+  // because runActivation catches the error itself and attempt's global fallback never
+  // fires. The activation really happened and the reloaded row truthfully reads Active; what
+  // went missing was the one fact the human needed, that the reads after it did not refresh.
+  const unread = await browser("?request=mcp_req_fixture", { existing: true });
+  try {
+    await unread.signIn("card-activate-unread");
+    unread.click("secondary-toggle");
+    const button = unread.clickable(control(unread.get("links"), "Activate this project link")!);
+    unread.setFailRequest(true);
+    unread.click(button);
+    await until(() => unread.link.active && !unread.get("refresh").disabled);
+    const reloaded = cards(unread.get("links"))[0]!;
+    assert.equal(badgeOf(reloaded)[0], "Active", "the activation really completed and the reloaded row says so");
+    // The card that was pressed is gone with the reload, so the outcome lands in the one
+    // surface that is still on screen rather than on a node the document no longer holds.
+    assert.equal(descend(reloaded).some(child => child.className === "callout failed"), false);
+    assert.equal(unread.visible("status"), true, "a post-activation read failure never disappears");
+    assert.match(unread.get("status").textContent, /This generation was activated, but your records could not be re-read afterwards/);
+    assert.match(unread.get("status").textContent, /no project permission is confirmed by this page/);
+    assert.match(unread.get("status").textContent, /Choose Refresh in the account menu/);
+    assert.doesNotMatch(unread.get("status").textContent, /refused or could not be reached/);
+    // Recovery is the control that note names, and it clears the line it replaced.
+    unread.setFailRequest(false);
+    unread.click("refresh");
+    await until(() => !unread.get("refresh").disabled && !unread.get("oauth-approve").hidden);
+    assert.equal(unread.visible("status"), false);
+  } finally { unread.restore(); }
+});
+
+test("two pending generations with nothing selectable keep the project link listing expanded instead of collapsing every Activate button", async () => {
+  const f = await browser("?handoff=" + "c7".repeat(32), { existing: true, listing: { links: [[pendingRow("first-pending", 1), pendingRow("second-pending", 2)]] } });
+  try {
+    await f.signIn("two-pending");
+    // One promoted card can name only one generation, so the listing that holds both buttons
+    // is open by default: neither Activate this project link is behind a drawer toggle.
+    assert.equal(f.visible("links-panel"), true);
+    assert.equal(f.visible("links"), true);
+    assert.equal(f.get("secondary-toggle").attributes.get("aria-expanded"), "true");
+    assert.match(f.get("secondary-summary").textContent, /^Hide links \(2\) & connections \(1\)$/);
+    const buttons = descend(f.get("links")).filter(child => child.tag === "button" && child.textContent === "Activate this project link");
+    assert.equal(buttons.length, 2);
+    for (const button of buttons) assert.equal(f.visible(button), true);
+    // It is a default, not a lock: the human can still collapse it, and it does not spring
+    // back open on the next render.
+    f.get("secondary-toggle").onclick!();
+    assert.equal(f.visible("links-panel"), false);
+    assert.equal(f.get("secondary-toggle").attributes.get("aria-expanded"), "false");
+    f.get("refresh").onclick!(); await until(() => !f.get("refresh").disabled);
+    assert.equal(f.visible("links-panel"), false, "a collapse the human chose is not overridden");
+    // Activating one of them leaves exactly one selectable link, so step 4 reviews it without
+    // another click and offers Authorize.
+    buttons[0]!.onclick!();
+    await until(() => !f.get("complete").hidden && !f.get("refresh").disabled);
+    assert.deepEqual(f.calls.filter(call => call.path === "oauthAuthority:activateLink").map(call => call.args), [{ linkId: "first-pending", generation: 1 }]);
+    assert.equal(f.visible("complete"), true);
+    assert.equal(f.get("handoff-badge").textContent, "Exact connection reviewed");
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args), [{ handoffId: "c7".repeat(32), linkId: "first-pending", generation: 1 }]);
+  } finally { f.restore(); }
+  // The same rule with no handoff and no request at all: activation is still the only action,
+  // so the idle page never collapses it either.
+  const idle = await browser("", { existing: true, listing: { links: [[pendingRow("idle-first", 1), pendingRow("idle-second", 2)]] } });
+  try {
+    await idle.signIn("two-pending-idle");
+    assert.equal(idle.visible("activate-link"), true);
+    assert.equal(idle.visible("links-panel"), true);
+    assert.equal(idle.get("secondary-toggle").attributes.get("aria-expanded"), "true");
+    assert.equal(descend(idle.get("links")).filter(child => child.tag === "button" && child.textContent === "Activate this project link").length, 2);
+  } finally { idle.restore(); }
+});
+
+test("with no pending activation to reach, the listings stay collapsed behind a drawer toggle that is unmistakably a control", async () => {
+  // Markup first: the trigger ships as a labelled, ARIA-wired button, not a bare caption.
+  const toggle = connectHtml.slice(connectHtml.indexOf('<button id="secondary-toggle"'), connectHtml.indexOf("</button>", connectHtml.indexOf('<button id="secondary-toggle"')));
+  assert.match(toggle, /aria-expanded="false"/);
+  assert.match(toggle, /aria-controls="secondary"/);
+  assert.match(toggle, /<span class="drawer-chevron" aria-hidden="true">▾<\/span>/);
+  assert.match(toggle, /<span id="secondary-summary">Show links &amp; connections<\/span>/);
+  // Stylesheet: a bordered, filled, high-contrast pill with a pointer cursor, a hover and a
+  // focus-visible state, and a chevron that follows aria-expanded. The muted borderless
+  // caption that read as static status text must not survive.
+  const rule = /\.drawer-toggle\{([^}]*)\}/.exec(connectCss)![1]!;
+  assert.match(rule, /border:1px solid rgba\(125,211,252,\.42\)/);
+  assert.match(rule, /border-radius:999px/);
+  assert.match(rule, /background:linear-gradient\(135deg,rgba\(15,23,42,\.92\),rgba\(30,41,59,\.72\)\)/);
+  assert.match(rule, /box-shadow:0 10px 24px rgba\(2,6,23,\.55\)/);
+  assert.match(rule, /color:#e2e8f0/);
+  assert.match(rule, /cursor:pointer/);
+  assert.match(rule, /font-weight:600/);
+  assert.doesNotMatch(rule, /border:0|background:transparent|color:var\(--muted\)/);
+  assert.match(connectCss, /\.drawer-toggle:hover\{border-color:rgba\(34,211,238,\.70\);[^}]*color:#fff\}/);
+  assert.match(connectCss, /\.drawer-toggle:focus-visible\{border-color:rgba\(34,211,238,\.70\)/);
+  assert.match(connectCss, /\.drawer-toggle\.failed\{border-color:rgba\(244,63,94,\.45\)/);
+  // Declared after the plain .failed rule and at higher specificity, so a failed pill still
+  // brightens under the cursor instead of staying frozen at its resting colours.
+  assert.match(connectCss, /\.drawer-toggle\.failed:hover,\.drawer-toggle\.failed:focus-visible\{border-color:rgba\(244,63,94,\.75\);color:#fff\}/);
+  assert.ok(connectCss.indexOf(".drawer-toggle.failed:hover") > connectCss.indexOf(".drawer-toggle:hover"), "the failed hover rule follows the plain one");
+  assert.match(connectCss, /\.drawer-toggle\[aria-expanded="true"\] \.drawer-chevron\{transform:rotate\(180deg\)\}/);
+  // Mobile keeps it a full-width tappable pill rather than shrinking it back to a caption.
+  assert.match(connectCss.slice(connectCss.indexOf("@media(max-width:620px)")), /\.drawer-toggle\{width:100%;padding:12px 16px\}/);
+  // The page itself: an active link means step 4 is the action, so the listings may stay
+  // collapsed — and the control that opens them says so in a verb and reports its own state.
+  const f = await browser("?handoff=" + "d7".repeat(32), { existing: true, listing: { links: [[activeRow("ready-link")]] } });
+  try {
+    await f.signIn("collapsed-with-action");
+    await until(() => !f.get("complete").hidden);
+    assert.equal(f.get("activate-link").hidden, true, "there is no pending generation to promote");
+    assert.equal(f.visible("secondary-toggle"), true);
+    assert.equal(f.get("secondary-toggle").attributes.get("aria-expanded"), "false");
+    assert.equal(f.get("secondary-toggle").className, "drawer-toggle");
+    assert.match(f.get("secondary-summary").textContent, /^Show links \(1\) & connections \(1\)$/);
+    assert.equal(f.visible("links-panel"), false); assert.equal(f.visible("connections-panel"), false);
+    f.get("secondary-toggle").onclick!();
+    assert.equal(f.get("secondary-toggle").attributes.get("aria-expanded"), "true");
+    assert.match(f.get("secondary-summary").textContent, /^Hide links \(1\) & connections \(1\)$/);
+    assert.equal(f.visible("links-panel"), true); assert.equal(f.visible("connections-panel"), true);
+  } finally { f.restore(); }
+  // An open handoff with no selectable and no pending link has nothing to promote either: the
+  // card says exactly that, and the obvious trigger is how the unusable records are read.
+  const unusable = { linkId: "spent-link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() - 1_000, expiresAt: Date.now() + 600_000, active: false, inForce: false, revoked: false, expired: false, reason: "activation_expired", selectable: false };
+  const none = await browser("?handoff=" + "e7".repeat(32), { existing: true, listing: { links: [[unusable]] } });
+  try {
+    await none.signIn("nothing-to-promote");
+    assert.equal(none.get("activate-link").hidden, true);
+    assert.equal(none.get("handoff-badge").textContent, "Nothing to authorize yet");
+    assert.match(none.get("handoff-note").textContent, /has no selectable project link, so there is nothing to authorize here yet/);
+    assert.equal(none.visible("links-panel"), false);
+    assert.equal(none.visible("secondary-toggle"), true);
+    none.get("secondary-toggle").onclick!();
+    assert.equal(none.visible("links-panel"), true);
+    assert.equal(cards(none.get("links")).length, 1, "the unusable record is reachable through that one obvious control");
+  } finally { none.restore(); }
+  // An open OAuth request is the other case that may stay collapsed: allowing or denying it
+  // is the action on that card, so even two pending generations do not push the listing open
+  // above it and the card keeps its zero-scroll focus.
+  const consent = await browser("?request=mcp_req_fixture", { existing: true, listing: { links: [[pendingRow("consent-pending-one", 1), pendingRow("consent-pending-two", 2)]] } });
+  try {
+    await consent.signIn("oauth-stays-primary");
+    assert.equal(consent.get("oauth").hidden, false);
+    assert.equal(consent.get("activate-link").hidden, true, "step 3 stays the one promoted card");
+    assert.equal(consent.visible("links-panel"), false);
+    assert.equal(consent.get("secondary-toggle").attributes.get("aria-expanded"), "false");
+    assert.match(consent.get("oauth-note").textContent, /Choose Activate this project link under 2. Project links/);
+    assert.match(consent.get("secondary-summary").textContent, /^Show links \(2\) & connections \(1\)$/);
+  } finally { consent.restore(); }
+});
+
 test("with no request or handoff open a usable pending link is promoted to its own focus card", async () => {
   const f = await browser("");
   try {
@@ -1458,7 +1801,7 @@ test("with no request or handoff open a usable pending link is promoted to its o
     // The listings stay one click below it rather than above it.
     assert.equal(f.get("secondary-toggle").hidden, false); assert.equal(f.get("listing-tabs").hidden, true);
     assert.equal(f.get("links-panel").hidden, true); assert.equal(f.get("connections-panel").hidden, true);
-    assert.match(f.get("secondary-summary").textContent, /Links \(1\) & Connections \(1\) ▸/);
+    assert.match(f.get("secondary-summary").textContent, /^Show links \(1\) & connections \(1\)$/);
     assert.equal(f.get("stage").className, "", "an open workflow keeps the narrow focused stage");
     f.get("activate-link-action").onclick!(); await until(() => f.link.active && !f.get("refresh").disabled);
     assert.deepEqual(f.calls.filter(call => call.path === "oauthAuthority:activateLink").map(call => call.args), [{ linkId: "link", generation: 1 }]);
@@ -1526,7 +1869,7 @@ test("a link listing failure while the Connections tab is active shows on the Pr
     assert.equal(f.visible("tab-links"), true);
     assert.equal(f.get("tab-links").className, "tab-btn failed");
     assert.doesNotMatch(f.get("tab-links").textContent, /\(0\)/);
-    assert.doesNotMatch(f.get("secondary-summary").textContent, /Project links \(0\)/);
+    assert.doesNotMatch(f.get("secondary-summary").textContent, /links \(0\)/);
     // The drawer badge still carries the text, but it is not rendered in the tabbed view, so
     // it cannot be the only place a failure is announced.
     assert.equal(f.get("secondary-badge").hidden, false, "the drawer badge still holds the failure text");
