@@ -26,6 +26,10 @@ if (process.argv.includes("--fixture-mcp")) {
       assert.ok(!tools.tools.some(t => /approve|configure|merge|deploy|raw|claim/.test(t.name)));
       const response = await client.callTool({ name: "coord_status", arguments: {} });
       assert.match(JSON.stringify(response), /fixture/);
+      assert.ok(tools.tools.some(t => t.name === "coord_file_idea"));
+      const filing = await client.callTool({ name: "coord_file_idea", arguments: { idea: "Fixture idea", why: "Exercise stdio" } });
+      assert.ok(!filing.isError);
+      assert.match(JSON.stringify(filing), /accepted/);
       const protectedCall = await client.callTool({ name: "coord_approve_goal", arguments: {} });
       assert.equal(protectedCall.isError, true);
     } finally { await client.close(); }

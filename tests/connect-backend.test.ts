@@ -12,6 +12,7 @@ import { CAPABILITIES, CLIENT_VERSION } from "../src/protocol.js";
 import * as projects from "../convex/projects.js";
 import * as memories from "../convex/memories.js";
 import * as approvalRequests from "../convex/approvalRequests.js";
+import * as ideas from "../convex/ideas.js";
 
 process.env.CONVEX_SITE_URL = "https://connect-fixture.convex.site";
 const site = process.env.CONVEX_SITE_URL;
@@ -1311,6 +1312,23 @@ test("optional target arguments grant no scope: a read-only connection still can
   await assert.rejects(f.call(memories.proposeRule, { ...request(), ...proposal("rule_unscoped") }), code("FORBIDDEN"));
   await assert.rejects(f.call(memories.proposeRule, { ...request(), ...proposal("rule_unscoped") }), (error: unknown) => /OAuth scope does not permit this operation/.test((error as { data: { message: string } }).data.message));
   assert(![...f.rows.values()].some(row => row._table === "memories"));
+});
+
+test("Connect read-only and proposal grants cannot discover or invoke filing, including direct Convex calls", async () => {
+  for (const scopes of [["coord:read"], ["coord:read", "coord:propose"]]) {
+    const { f, link } = await setup();
+    f.grant.scopes = scopes;
+    await connected(f, link);
+    const before = structuredClone(f.rows);
+    const listing = await (await rpc(f, "tools/list", {})).json() as { result: { tools: Array<{ name: string }> } };
+    assert(!listing.result.tools.some(tool => tool.name === "coord_file_idea"));
+    const args = { idea: "Add keyboard shortcut support", why: "The picker takes several clicks" };
+    const result = await callTool(f, "coord_file_idea", args);
+    assert(result.result?.isError || result.error, JSON.stringify(result));
+    assert.match(toolError(result), /not found|unknown/i);
+    await assert.rejects(f.call(ideas.file, { ...request(), ...args }), code("FORBIDDEN"));
+    assert.deepEqual(f.rows, before);
+  }
 });
 
 test("direct Convex callers still carry and still fail the first-party wire handshake", async () => {

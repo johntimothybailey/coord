@@ -40,6 +40,7 @@ test("T5/T15 parsed runtime MCP under dedicated HOME completes checkpoint/review
     input.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
     const tools = await request("tools/list") as { tools: { name: string }[] };
     for (const name of ["coord_checkpoint", "coord_review", "coord_finalize", "coord_finish_replan"]) assert.ok(tools.tools.some(tool => tool.name === name));
+    assert.ok(!tools.tools.some(tool => tool.name === "coord_file_idea"));
     const spoof = await tool("coord_checkpoint", { checkpointId: "spoof", runtimePath: f.runtimePath, approved: true }); assert.equal(spoof.isError, true);
     assert.equal(f.calls.filter(call => call.path === "checkpoints:prepare").length, 0);
     assert.ok(!(await tool("coord_progress", { requestId: "mcp_progress", expectedRevision: 0, progress: JSON.stringify({ completed: ["Changed actual taskboard store"], remaining: ["Publish verified artifact"] }) })).isError);

@@ -3,6 +3,7 @@ import { canonicalJson } from "./canonical.js";
 import { buildContext, type ContextSource } from "./context.js";
 import { CoordError, DEFAULTS, boundedMcpClientInfo, type Harness, type RunIdentity } from "./protocol.js";
 import type { CoordBackend, RunConnection } from "./mcp.js";
+import { IDEA_FILING_INSTRUCTIONS } from "./idea-filing.js";
 
 export function backendFailure(error: unknown): CoordError {
   if (error instanceof CoordError) return error;
@@ -91,6 +92,7 @@ export async function runCoordHook(options: HookOptions): Promise<Record<string,
       text = offer.text; blocked = offer.blocked;
     } catch (error) { const failure = backendFailure(error); text = `${failure.code}: ${failure.message}. Stop run-scoped edits and publication; read-only diagnostics remain available.`; blocked = true; }
   } else if (options.event === "PreToolUse") blocked = nativeMutation;
+  if (!options.run && options.event === "SessionStart") text += `\n\n${IDEA_FILING_INSTRUCTIONS}`;
   // Keep diagnostic and conflict-resolution tools usable while disputed edits are blocked.
   const deny = blocked && nativeMutation;
   if (options.harness !== "antigravity") return { hookSpecificOutput: { hookEventName: options.event, additionalContext: text, ...(options.event === "PreToolUse" && deny ? { permissionDecision: "deny", permissionDecisionReason: text } : {}) } };

@@ -21,6 +21,7 @@ import type * as crons from "../crons.js";
 import type * as dispatch from "../dispatch.js";
 import type * as exports from "../exports.js";
 import type * as goals from "../goals.js";
+import type * as ideas from "../ideas.js";
 import type * as lifecycle from "../lifecycle.js";
 import type * as machines from "../machines.js";
 import type * as memories from "../memories.js";
@@ -51,6 +52,7 @@ declare const fullApi: ApiFromModules<{
   dispatch: typeof dispatch;
   exports: typeof exports;
   goals: typeof goals;
+  ideas: typeof ideas;
   lifecycle: typeof lifecycle;
   machines: typeof machines;
   memories: typeof memories;
