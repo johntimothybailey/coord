@@ -379,6 +379,8 @@ export async function startConnect(): Promise<void> {
   // Links and connections page independently: one section's failure or volume never
   // disables the other, and Disconnect stays reachable when link listing fails.
   const selectableLinks = new Map<string, Link>();
+  const pilotChoices = new Map<string, Link>();
+  let explicitPilotChoice: string | undefined;
   const displayedLinkIds = new Set<string>();
   const cursors: Record<Section, string | null> = { links: null, connections: null };
   const counts = { links: 0, usable: 0, pending: 0, connections: 0 };
@@ -393,13 +395,18 @@ export async function startConnect(): Promise<void> {
   const availability = () => {
     if (pilotSelection) return pilotSelection.active ? "active" : "pending";
     if (pilotSelection === null || linksUnavailable) return "unavailable";
-    return selectableLinks.size ? "active" : counts.usable ? "pending" : "none";
+    return selectableLinks.size || pilotChoices.size ? "active" : counts.usable ? "pending" : "none";
   };
   const unreadLinkPages = () => cursors.links ? " More project link pages are unread: choose Show more project links under 2. Project links to continue reading your exact recorded links." : "";
   // The link this page would review: the select is the single source of truth even while it
   // is hidden, because one active link still populates it.
-  const chosenLink = () => pilotSelection !== undefined ? pilotSelection?.active ? pilotSelection : undefined
-    : selectableLinks.get(($("project-choice") as HTMLSelectElement).value) ?? (selectableLinks.size === 1 ? [...selectableLinks.values()][0] : undefined);
+  const chosenLink = () => {
+    if (pilotSelection !== undefined) return pilotSelection?.active ? pilotSelection : undefined;
+    if (explicitPilotChoice) return pilotChoices.get(explicitPilotChoice);
+    return selectableLinks.get(($("project-choice") as HTMLSelectElement).value) ?? (selectableLinks.size === 1 ? [...selectableLinks.values()][0] : undefined);
+  };
+  const hasProjectChoices = () => pilotSelection === undefined &&
+    (selectableLinks.size >= 2 || pilotChoices.size > 0 || (!!explicitPilotChoice && selectableLinks.size > 0));
   // What the card is describing: a reviewed binding keeps naming its own exact link even if
   // the select has moved on, so a hero can never name a project the displayed digest is not for.
   const displayLink = () => (reviewed ? selectableLinks.get(reviewed.linkId) : undefined) ?? chosenLink();
@@ -434,7 +441,9 @@ export async function startConnect(): Promise<void> {
       : `Application user ID ${signedInUserId} has no selectable project link, so step 4 would have nothing to bind.`;
     return `Warning: ${warning}${unreadLinkPages()}`;
   };
-  const pendingHandoffNote = () => availability() === "active"
+  const pendingHandoffNote = () => pilotSelection === undefined && hasProjectChoices() && !chosenLink()
+    ? "Choose the exact project link to review. A pilot link requires your selection and fresh consent for this host connection."
+    : availability() === "active"
     ? `Reading the exact server-derived connection for this project link…${unreadLinkPages()}`
     : availability() === "unavailable"
     ? pilotSelection === null ? "The intended pilot link is not available for this handoff. Wait for the owner or refresh status before reviewing project access."
@@ -597,7 +606,7 @@ export async function startConnect(): Promise<void> {
         if (selectable) badge("handoff-badge", "Reading the exact connection…", "info"); else badge("handoff-badge", promoteActivation() ? "Waiting on step 2 activation" : "Nothing to authorize yet", "warn");
         if (!selectable) hideReview();
       }
-      showPicker(pilotSelection === undefined && selectableLinks.size >= 2);
+      showPicker(hasProjectChoices());
       handoffChrome("pending");
     }
     layout();
@@ -606,7 +615,7 @@ export async function startConnect(): Promise<void> {
   const sectionNote = (key: Section, value: string) => { if (key === "links") { note("link-note", value); return; } connectionNote.textContent = value; connectionNote.hidden = !value; };
   const resetSection = (key: Section) => {
     cursors[key] = null; counts[key] = 0; footers[key].replaceChildren(); host(key).replaceChildren();
-    if (key === "links") { counts.usable = 0; counts.pending = 0; pendingActivation = undefined; selectableLinks.clear(); displayedLinkIds.clear(); $("project-choice").replaceChildren(); }
+    if (key === "links") { counts.usable = 0; counts.pending = 0; pendingActivation = undefined; selectableLinks.clear(); pilotChoices.clear(); displayedLinkIds.clear(); $("project-choice").replaceChildren(); }
     else { sectionNote("connections", ""); host(key).append(connectionNote); }
   };
   const attachFooter = (key: Section) => { host(key).append(footers[key]); };
@@ -630,7 +639,7 @@ export async function startConnect(): Promise<void> {
     pageButton(key, key === "links" ? "Reload project links" : "Reload connections", null); attachFooter(key);
     if (key === "links") { note("review-error", ""); show("review", false); refreshGuidance(); } else layout();
   };
-  const linkNote = () => sectionNote("links", counts.usable ? "Activate the exact pending generation, or choose an active link below." : cursors.links ? "No selectable project link appears on the pages read so far. Choose Show more project links to continue reading your exact recorded links." : counts.links ? "Your recorded project links are listed, but none is currently selectable. Ask the project owner to check the exact generation." : "No project link exists. Ask the project owner to arrange access for this account, then choose Refresh here.");
+  const linkNote = () => sectionNote("links", counts.usable ? "Activate the exact pending generation, or choose an active link below." : pilotChoices.size ? "Active pilot links can be selected for review in the project handoff." : cursors.links ? "No selectable project link appears on the pages read so far. Choose Show more project links to continue reading your exact recorded links." : counts.links ? "Your recorded project links are listed, but none is currently selectable. Ask the project owner to check the exact generation." : "No project link exists. Ask the project owner to arrange access for this account, then choose Refresh here.");
   const connectionsNote = () => { if (counts.connections) { sectionNote("connections", ""); return; } sectionNote("connections", cursors.connections ? "No connection record appears on the pages read so far. Choose Show more connections to continue reading your exact recorded connections." : "No connection record exists for this account. A host OAuth grant and exact project consent in this browser create one."); };
   function renderLink(link: PageLink, usable: boolean) {
     if (displayedLinkIds.has(link.linkId)) return;
@@ -659,14 +668,24 @@ export async function startConnect(): Promise<void> {
         if (message && !outcome.isConnected) announce(message);
       }); } } : undefined,
     });
-    // Keep pilot history in the account list but never default it into another handoff.
-    if (link.pilotIssued) return;
-    if (usable) counts.usable++;
-    if (activate) counts.pending++;
-    if (activate && pendingActivation === undefined) pendingActivation = link;
+    // Keep pilot links out of automatic activation and selection in unscoped handoffs.
+    if (!link.pilotIssued) {
+      if (usable) counts.usable++;
+      if (activate) counts.pending++;
+      if (activate && pendingActivation === undefined) pendingActivation = link;
+    }
     if (!usable || !link.active) return;
-    selectableLinks.set(link.linkId, link);
-    const option = document.createElement("option"); option.value = link.linkId; option.textContent = `${link.projectId} · ${link.backendId} · generation ${link.generation}`; $("project-choice").append(option);
+    const picker = $("project-choice") as HTMLSelectElement;
+    const hasLegacy = selectableLinks.size > 0;
+    if (link.pilotIssued && !hasLegacy && !pilotChoices.size) {
+      const placeholder = document.createElement("option"); placeholder.value = ""; placeholder.textContent = "Choose a project link"; picker.append(placeholder);
+    }
+    (link.pilotIssued ? pilotChoices : selectableLinks).set(link.linkId, link);
+    const option = document.createElement("option"); option.value = link.linkId;
+    option.textContent = `${link.projectId} · ${link.backendId} · generation ${link.generation}${link.pilotIssued ? " · pilot" : ""}`;
+    picker.append(option);
+    if (explicitPilotChoice === link.linkId) picker.value = link.linkId;
+    else if (!explicitPilotChoice && !hasLegacy) picker.value = link.pilotIssued ? "" : link.linkId;
   }
   function renderConnection(connection: Connection) {
     counts.connections++;
@@ -816,7 +835,7 @@ export async function startConnect(): Promise<void> {
       const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone);
     }
     if (state !== "pending") { hideReview(); reviewFailure = false; note("review-error", ""); show("review", false); }
-    showPicker(state === "pending" && pilotSelection === undefined && selectableLinks.size >= 2);
+    showPicker(state === "pending" && hasProjectChoices());
     show("cancel", state === "pending"); show("cancel-zone", state === "pending");
     handoffChrome(state);
     refreshGuidance();
@@ -931,7 +950,7 @@ export async function startConnect(): Promise<void> {
   // card in its changed shape beside a different name would misstate which account is at stake.
   $("username").oninput = () => { if (!ceremony) return; ceremony = undefined; resetSignin(); };
   $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); resetSignin(); busy(false); announce("Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
-  $("signout").onclick = () => { generation++; ownerPanel?.reset(); controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; pilotSelection = undefined; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activationDrawer = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("activate-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
+  $("signout").onclick = () => { generation++; ownerPanel?.reset(); controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; pilotSelection = undefined; explicitPilotChoice = undefined; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activationDrawer = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("activate-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
   $("refresh").onclick = () => { void attempt(epoch => refresh(epoch, true)); };
   // Copying is local and reads only the displayed public identifier, so it stays outside
   // attempt and never claims a server outcome. It copies the exact full ID rather than the
@@ -956,7 +975,16 @@ export async function startConnect(): Promise<void> {
   // Changing the selection retires the displayed binding immediately and reviews the new one
   // automatically. The epoch bump plus the review token mean the answer for the selection
   // left behind can never land on the selection now chosen.
-  $("project-choice").onchange = () => { generation++; hideReview(); reviewFailure = false; note("review-error", ""); show("review", false); busy(false); badge("handoff-badge", "Reading the exact connection…", "info"); text("handoff-note", "Project selection changed. This exact selection is being read again; a request already submitted may have completed, so refresh status if uncertain."); handoffChrome("pending"); void attempt(epoch => autoReview(epoch)); };
+  $("project-choice").onchange = () => {
+    if (handoffState !== "pending" || pilotSelection !== undefined) return;
+    const selected = ($("project-choice") as HTMLSelectElement).value;
+    explicitPilotChoice = pilotChoices.has(selected) ? selected : undefined;
+    generation++; hideReview(); reviewFailure = false; note("review-error", ""); show("review", false); busy(false);
+    badge("handoff-badge", "Reading the exact connection…", "info");
+    text("handoff-note", "Project selection changed. This exact selection is being read again; a request already submitted may have completed, so refresh status if uncertain.");
+    handoffChrome("pending");
+    void attempt(epoch => autoReview(epoch));
+  };
   $("review").onclick = () => { void attempt(epoch => autoReview(epoch)); };
   // The authorized state is recorded in handoffState, exactly as a fresh connect:status
   // read would record it, so no later link-page read retracts this confirmed outcome or

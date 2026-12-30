@@ -9,7 +9,8 @@ import { BackendFixture } from "./backend.fixture.js";
 import { bootstrap, digest } from "../convex/auth.js";
 import * as connect from "../convex/connect.js";
 import * as actions from "../convex/ownerLinking.js";
-import { activateLink, installLink } from "../convex/oauthAuthority.js";
+import { activateLink, installLink, revokeConnection } from "../convex/oauthAuthority.js";
+import { status as projectStatus } from "../convex/projects.js";
 import type { Doc, MutationCtx } from "../convex/server.js";
 
 const site = "https://owner-link-fixture.convex.site";
@@ -39,12 +40,17 @@ class Fixture extends BackendFixture {
   hiddenGrant: string | undefined;
   override context(): MutationCtx {
     const ctx = super.context();
+    ctx.db.normalizeId = ((_table: string, id: string) => typeof id === "string" && this.rows.has(id) ? id : null) as typeof ctx.db.normalizeId;
     ctx.auth = { getUserIdentity: async () => this.currentUser ? { subject: this.session } : null } as MutationCtx["auth"];
     ctx.runQuery = (async (ref: unknown, args: Row) => {
       const address = getFunctionAddress(ref).reference ?? "";
       if (address.endsWith("public/getSession")) return this.currentUser ? { userId: this.currentUser } : null;
       if (address.endsWith("public/getUsername")) return "fixture-person";
       if (address.endsWith("grants/list")) return this.table("fixtureGrants").filter(row => row.userId === args.userId && row._id !== this.hiddenGrant);
+      if (address.endsWith("tokens/verify")) {
+        const grant = this.table("fixtureGrants").find(row => row.bearerHash === args.hash);
+        return grant ? { ...grant, grantId: grant._id, kind: "access" } : null;
+      }
       throw new Error("Unexpected query " + address);
     }) as MutationCtx["runQuery"];
     const insert = ctx.db.insert.bind(ctx.db);
@@ -368,6 +374,60 @@ test("separate own issue, explicit activation, and exact revoke after source los
   assert.equal(f.rows.get(unrelated)?.revokedAt, undefined);
   assert.equal(f.table("identityLinks").filter(row => row.revokedAt !== undefined).length, 1);
   assert.equal(f.table("ownerAppointments")[0]!.suspendedAt, undefined);
+});
+
+test("Disconnect keeps the old grant revoked while a fresh grant can explicitly consent to the still-active pilot link", async () => {
+  const { f, user, appoint, reviewAction } = await setup();
+  await appoint();
+  const resource = site + "/mcp";
+  const newGrant = async (bearer: string) => f.fake("fixtureGrants", {
+    userId: user, kind: "oauth", clientId: "host", resource, scopes: ["coord:read"], bearerHash: await digest(bearer),
+  });
+  const oldBearer = "old-fixture-bearer";
+  const oldGrant = await newGrant(oldBearer);
+  const start = (bearer: string) => f.call(connect.finish, { bearer }) as Promise<{ handoffId: string; state: string; backendId: string; projectId: string; grantId: string }>;
+  const old = await start(oldBearer);
+  const issued = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn", handoffId: old.handoffId })));
+  const link = { linkId: issued.linkId!, generation: issued.generation! };
+  await f.call(activateLink, link);
+  const authorize = async (handoffId: string) => {
+    const review = await resultOf(f.call(connect.review, { handoffId, ...link }));
+    await f.call(connect.complete, { handoffId, ...link, digest: review.digest! });
+  };
+  await authorize(old.handoffId);
+  const oldBinding = await start(oldBearer);
+  await f.call(projectStatus, connect.connectIdentity(oldBearer, oldBinding, oldGrant));
+  const oldConnection = f.table("mcpConnections").find(row => row.grantId === oldGrant)!;
+  await f.call(revokeConnection, { connectionId: oldConnection._id as Id<"mcpConnections"> });
+  assert(!f.rows.has(oldGrant));
+  assert(f.rows.get(String(oldConnection._id))?.revokedAt);
+  assert.equal(f.rows.get(link.linkId)?.active, true);
+  await assert.rejects(f.call(projectStatus, connect.connectIdentity(oldBearer, oldBinding, oldGrant)));
+
+  const freshBearer = "fresh-fixture-bearer";
+  const freshGrant = await newGrant(freshBearer);
+  const firstFresh = await start(freshBearer);
+  assert.deepEqual(await f.call(connect.status, { handoffId: firstFresh.handoffId }), { state: "pending" });
+  assert.equal(f.table("mcpConnections").some(row => row.grantId === freshGrant), false);
+  await f.call(connect.cancel, { handoffId: firstFresh.handoffId });
+  const retry = await start(freshBearer);
+  assert.notEqual(retry.handoffId, firstFresh.handoffId);
+  await assert.rejects(f.call(connect.complete, { handoffId: firstFresh.handoffId, ...link, digest: "0".repeat(64) }));
+  await assert.rejects(f.call(connect.review, { handoffId: retry.handoffId, ...link, generation: link.generation + 1 }));
+  await authorize(retry.handoffId);
+  const bound = await start(freshBearer);
+  assert.equal(bound.state, "bound");
+  const read = await f.call(projectStatus, connect.connectIdentity(freshBearer, bound, freshGrant)) as { project: { id: string } };
+  assert.equal(read.project.id, "project");
+  await f.call(connect.confirmStatus, { bearer: freshBearer });
+  assert.equal((await resultOf(f.call(connect.status, { handoffId: retry.handoffId }))).state, "connected");
+  assert(f.rows.get(String(oldConnection._id))?.revokedAt);
+  await f.call(actions.finish, await reviewAction({ action: "revoke", ...link }));
+  await assert.rejects(f.call(projectStatus, connect.connectIdentity(freshBearer, bound, freshGrant)));
+  const afterRevoke = "after-revoke-fixture-bearer";
+  await newGrant(afterRevoke);
+  const refusedHandoff = await start(afterRevoke);
+  await assert.rejects(f.call(connect.review, { handoffId: refusedHandoff.handoffId, ...link }));
 });
 
 test("teammate request matching is zero-authority, stays scoped, and refuses replacement of an expired link", async () => {

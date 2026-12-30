@@ -1195,6 +1195,55 @@ test("a pilot tab keeps its exact target through failed pagination and reload, w
   } finally { reloaded.restore(); }
 });
 
+test("a fresh unscoped handoff offers a paged pilot generation only for explicit review and consent", async () => {
+  const handoffId = "5".repeat(64);
+  const pilot = { ...activeRow("fresh-pilot"), revoked: false, pilotIssued: true };
+  const legacy = activeRow("legacy-control");
+  const f = await browser("?handoff=" + handoffId, { existing: true, listing: { links: [[legacy], [pilot]] } });
+  try {
+    await f.signIn("recipient");
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args.linkId), [legacy.linkId]);
+    f.click("secondary-toggle");
+    f.click(control(f.get("links"), "Show more project links")!);
+    await until(() => f.visible("project-choice"));
+    const picker = f.get("project-choice");
+    assert(picker.children.some(option => option.value === pilot.linkId && option.textContent.includes("generation 2")));
+    assert.equal(picker.value, legacy.linkId);
+    picker.value = pilot.linkId;
+    picker.onchange!();
+    await until(() => f.visible("complete") && !f.get("complete").disabled);
+    assert.equal(f.calls.filter(call => call.path === "connect:review").at(-1)?.args.linkId, pilot.linkId);
+    assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
+    f.click("complete");
+    await until(() => f.get("handoff-note").textContent.includes("awaiting the host"));
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:complete").map(call => [call.args.handoffId, call.args.linkId, call.args.generation]),
+      [[handoffId, pilot.linkId, pilot.generation]]);
+  } finally { f.restore(); }
+});
+
+test("a reloaded unscoped handoff does not default to its only active pilot link, and cancel sends no consent", async () => {
+  const handoffId = "6".repeat(64);
+  const pilot = { ...activeRow("only-pilot"), revoked: false, pilotIssued: true };
+  const revoked = { ...activeRow("revoked-pilot"), revoked: true, selectable: false, pilotIssued: true, reason: "revoked" };
+  const f = await browser("", { existing: true, restoredHandoff: handoffId, listing: { links: [[pilot, revoked]] } });
+  try {
+    await f.signIn("recipient");
+    const picker = f.get("project-choice");
+    assert.equal(f.visible("project-choice"), true);
+    assert.equal(picker.value, "");
+    assert(!picker.children.some(option => option.value === revoked.linkId));
+    assert.equal(f.calls.some(call => call.path === "connect:review"), false);
+    assert.equal(f.get("complete").hidden, true);
+    picker.value = pilot.linkId;
+    picker.onchange!();
+    await until(() => f.visible("complete") && !f.get("cancel").disabled);
+    f.click("cancel");
+    await until(() => f.get("handoff-note").textContent.includes("cancelled"));
+    assert.equal(f.get("complete").hidden, true);
+    assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
+  } finally { f.restore(); }
+});
+
 test("a lost owner finish response offers scoped cancellation and allows fresh review after readback", async () => {
   let status = "pending", attempts = 0;
   const f = await browser("?handoff=" + "c".repeat(64), {
