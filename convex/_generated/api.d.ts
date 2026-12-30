@@ -15,6 +15,8 @@ import type * as authSignin from "../authSignin.js";
 import type * as connect from "../connect.js";
 import type * as authCore from "../authCore.js";
 import type * as oauthAuthority from "../oauthAuthority.js";
+import type * as ownerLinking from "../ownerLinking.js";
+import type * as ownerLinkingSchema from "../ownerLinkingSchema.js";
 import type * as mcpConsent from "../mcpConsent.js";
 import type * as checkpoints from "../checkpoints.js";
 import type * as crons from "../crons.js";
@@ -46,6 +48,8 @@ declare const fullApi: ApiFromModules<{
   authSignin: typeof authSignin;
   connect: typeof connect;
   oauthAuthority: typeof oauthAuthority;
+  ownerLinking: typeof ownerLinking;
+  ownerLinkingSchema: typeof ownerLinkingSchema;
   mcpConsent: typeof mcpConsent;
   checkpoints: typeof checkpoints;
   crons: typeof crons;

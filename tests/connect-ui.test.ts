@@ -48,7 +48,7 @@ const noteOf = (card: Element) => descend(card).find(child => child.className ==
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
-async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
+async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
@@ -110,10 +110,11 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   install("sessionStorage", storage); install("history", { replaceState: (_a: unknown, _b: unknown, value: string) => history.push(value) });
   install("location", { origin: site, pathname: "/connect", search: query, assign: (value: string) => navigation.push(value) });
   install("fetch", async (input: string, init?: RequestInit) => {
-    if (input === "/connect/config") return Response.json({ siteOrigin: site, backendUrl: backend });
+    if (input === "/connect/config") return Response.json({ siteOrigin: site, backendUrl: backend, ...(options.pilot ? { ownerLinking: true } : {}) });
     assert.ok(String(input).startsWith(backend + "/api/"));
     const payload = JSON.parse(String(init?.body)) as { path: string; args: Record<string, unknown>[] }; const args = payload.args[0]!; calls.push({ path: payload.path, args });
     let value: unknown;
+    if (payload.path.startsWith("ownerLinking:") && options.pilot) return Response.json({ status: "success", value: options.pilot(payload.path, args), logLines: [] });
     switch (payload.path) {
       case "authSignin:startSignInWithUsernamePasskey": value = { success: true, step: options.existing ? "authenticate" : "register", options: { challenge: "AQI", rp: { id: "connect-ui.convex.site", name: "Coord" }, rpId: "connect-ui.convex.site", user: { id: "Aw", name: "name", displayName: "name" }, pubKeyCredParams: [{ type: "public-key", alg: -7 }], excludeCredentials: [], allowCredentials: [], userVerification: "required" } }; break;
       case "authSignin:finishSignUpWithUsernamePasskey": case "authSignin:finishSignInWithUsernamePasskey": value = options.finish ? await options.finish() : { status: "complete", tokens }; break;
@@ -1076,8 +1077,7 @@ test("an OAuth request for an account with no selectable link warns inline befor
     await f.signIn("other-account");
     const note = f.get("oauth-note").textContent;
     assert.match(note, /Application user ID public-user has no selectable project link/);
-    assert.match(note, /Choose Copy ID in the account menu above to compare this exact Application user ID/);
-    assert.match(note, /an OAuth grant stays bound to the user who approved it/);
+    assert.doesNotMatch(note, /another username|another account/);
     assert.match(content(f.get("oauth-summary")), /No selectable project link/);
     assert.match(f.get("step-progress").textContent, /No selectable project link is listed for Application user ID public-user/);
     // First-time setup needs this exact ID in an owner terminal, so Copy ID is also offered
@@ -1110,10 +1110,48 @@ test("the pending handoff note names the exact next click for each link availabi
     await none.signIn("no-link");
     const note = none.get("handoff-note").textContent;
     assert.match(note, /Application user ID public-user has no selectable project link, so there is nothing to authorize here yet/);
-    assert.match(note, /Install and activate an owner link plan for this exact ID/);
-    assert.match(note, /start a fresh host mcp login signed in as that account/);
+    assert.match(note, /Ask the project owner to arrange access for this exact account/);
+    assert.doesNotMatch(note, /another username|fresh host mcp login/);
     assert.equal(none.get("project-choice").children.length, 0);
   } finally { none.restore(); }
+});
+
+test("pilot request and later exact activation work in the original handoff tab without granting consent", async () => {
+  const handoffId = "b".repeat(64);
+  let requested = false, issued = false, f: Awaited<ReturnType<typeof browser>>;
+  f = await browser("?handoff=" + handoffId, {
+    existing: true,
+    listing: { links: [[]] },
+    pilot: (path, args) => {
+      if (path === "ownerLinking:requestAccess") {
+        assert.equal(args.code, "private-entry-code-fixture");
+        assert.equal(args.handoffId, handoffId);
+        requested = true;
+        return { status: "recorded" };
+      }
+      assert.equal(path, "ownerLinking:dashboard");
+      return { own: requested ? [{ state: issued ? "issued" : "pending", requestId: "request", reference: "reference-fixture",
+        link: issued ? f.link : null }] : [], ownIssued: [], owner: null };
+    },
+  });
+  try {
+    await f.signIn("teammate");
+    assert.match(f.get("handoff-note").textContent, /Use Project access/);
+    const panel = f.get("owner-linking-body");
+    descend(panel).find(node => node.tag === "input")!.value = "private-entry-code-fixture";
+    f.click(control(panel, "Request read-only project access")!);
+    await until(() => content(panel).includes("reference-fixture"));
+    assert.equal(f.get("complete").hidden, true);
+    assert(![...f.storage.items.values()].some(value => value.includes("private-entry-code-fixture")));
+    issued = true;
+    f.click(control(panel, "Refresh project access")!);
+    await until(() => f.visible("activate-link-action"));
+    assert.equal(f.get("complete").hidden, true);
+    f.click("activate-link-action");
+    await until(() => f.visible("complete"));
+    assert.equal(f.navigation.length, 0);
+    assert.equal(f.calls.filter(call => call.path === "connect:complete").length, 0);
+  } finally { f.restore(); }
 });
 
 test("disconnecting this tab's own handoff connection clears the stale Connected note without failing the page", async () => {

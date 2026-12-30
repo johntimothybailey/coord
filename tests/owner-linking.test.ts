@@ -1,0 +1,336 @@
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, sign, randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import test from "node:test";
+import { getFunctionAddress } from "convex/server";
+import { BackendFixture } from "./backend.fixture.js";
+import { bootstrap, digest } from "../convex/auth.js";
+import * as connect from "../convex/connect.js";
+import * as actions from "../convex/ownerLinking.js";
+import { activateLink, installLink } from "../convex/oauthAuthority.js";
+import type { Doc, MutationCtx } from "../convex/server.js";
+
+const site = "https://owner-link-fixture.convex.site";
+process.env.CONVEX_SITE_URL = site;
+const require = createRequire(import.meta.url);
+const componentPath = join(dirname(require.resolve("@convex-dev/auth/package.json")), "dist/components/passkey/authentication.js");
+const component = await import(pathToFileURL(componentPath).href) as { finishAuthentication: { _handler(ctx: unknown, args: unknown): Promise<unknown> } };
+type Id<T extends Parameters<BackendFixture["seed"]>[0]> = Doc<T>["_id"];
+type Row = Record<string, unknown>;
+type DecisionArgs = {
+  action: "issueOwn" | "issueTeammate" | "deny" | "revoke" | "openEntry";
+  requestId?: Id<"ownerLinkRequests">; reference?: string; linkId?: Id<"identityLinks">; generation?: number;
+};
+type Result = {
+  status?: string; state?: string; intentId?: Id<"ownerIntents">; requestId?: Id<"ownerLinkRequests">;
+  reference?: string; entryCode?: string; challenge?: string; digest?: string; linkId?: Id<"identityLinks">; generation?: number;
+};
+const resultOf = async (promise: Promise<unknown>) => await promise as Result;
+const buffersEqual = (a: unknown, b: unknown) => a instanceof ArrayBuffer && b instanceof ArrayBuffer
+  ? Buffer.from(a).equals(Buffer.from(b)) : a === b;
+
+class Fixture extends BackendFixture {
+  currentUser: Id<"users"> | null = null;
+  session = "session-1";
+  failEffect = false;
+  override context(): MutationCtx {
+    const ctx = super.context();
+    ctx.auth = { getUserIdentity: async () => this.currentUser ? { subject: this.session } : null } as MutationCtx["auth"];
+    ctx.runQuery = (async (ref: unknown, args: Row) => {
+      const address = getFunctionAddress(ref).reference ?? "";
+      if (address.endsWith("public/getSession")) return this.currentUser ? { userId: this.currentUser } : null;
+      if (address.endsWith("public/getUsername")) return "fixture-person";
+      if (address.endsWith("grants/list")) return this.table("fixtureGrants").filter(row => row.userId === args.userId);
+      throw new Error("Unexpected query " + address);
+    }) as MutationCtx["runQuery"];
+    const insert = ctx.db.insert.bind(ctx.db);
+    ctx.db.insert = (async (table: string, value: Row) => {
+      if (table === "ownerEffects" && this.failEffect) throw new Error("Injected effect-write failure");
+      return insert(table as never, value as never);
+    }) as typeof ctx.db.insert;
+    ctx.db.delete = (async (id: string) => { this.rows.delete(id); }) as typeof ctx.db.delete;
+    ctx.runMutation = (async (ref: unknown, args: Row) => {
+      const address = getFunctionAddress(ref).reference ?? "";
+      if (address.endsWith("grants/revoke")) {
+        const grant = this.table("fixtureGrants").find(row => row._id === args.grantId && row.userId === args.userId);
+        if (!grant) throw new Error("Missing fixture grant");
+        this.rows.delete(String(grant._id));
+        return null;
+      }
+      if (address.endsWith("authentication/startAuthentication")) {
+        // Fixture supplies the component challenge storage/scheduling boundary.
+        const challenge = Uint8Array.from(randomBytes(32)).buffer;
+        this.fake("challenges", { challenge, kind: "authentication", purpose: args.purpose, userId: args.userId });
+        return { challenge, allowCredentials: this.table("passkeys").filter(row => row.userId === args.userId).map(row => ({ id: row.credentialId })) };
+      }
+      if (address.endsWith("authentication/finishAuthentication")) {
+        const table = (name: string) => {
+          let selected: Row[] = [];
+          return {
+            withIndex: (_name: string, filter: (q: unknown) => void) => {
+              filter({ eq: (key: string, value: unknown) => { selected = this.table(name).filter(row => buffersEqual(row[key], value)); } });
+              return { first: async () => selected[0] ?? null };
+            },
+          };
+        };
+        return component.finishAuthentication._handler({
+          db: { query: table, delete: (_table: string, id: string) => this.rows.delete(id),
+            patch: (_table: string, id: string, patch: Row) => this.patch(id, patch) },
+        }, args);
+      }
+      throw new Error("Unexpected mutation " + address);
+    }) as MutationCtx["runMutation"];
+    return ctx;
+  }
+  table(table: string) { return [...this.rows.values()].filter(row => row._table === table); }
+  fake(table: string, document: Row) {
+    const id = `fake_${++this.serial}`;
+    this.rows.set(id, { ...document, _id: id, _creationTime: Date.now(), _table: table });
+    return id;
+  }
+  patch(id: string, fields: Row) { const old = this.rows.get(id); assert(old); this.rows.set(id, { ...old, ...structuredClone(fields) }); }
+  key(userId: Id<"users">) {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const jwk = publicKey.export({ format: "jwk" });
+    // COSE EC2 ES256 public key, a five-entry CBOR map containing P-256 coordinates.
+    const cose = Buffer.concat([Buffer.from("a5010203262001215820", "hex"), Buffer.from(jwk.x!, "base64url"),
+      Buffer.from("225820", "hex"), Buffer.from(jwk.y!, "base64url")]);
+    const raw = Uint8Array.from(randomBytes(20));
+    const id = Buffer.from(raw).toString("base64url");
+    const keyId = this.fake("passkeys", { credentialId: raw.buffer, publicKey: Uint8Array.from(cose).buffer, userId, counter: 0, transports: [] });
+    const respond = (challenge: string, options: { origin?: string; flags?: number } = {}) => {
+      const client = Buffer.from(JSON.stringify({ challenge, type: "webauthn.get", origin: options.origin ?? site }));
+      const auth = Buffer.concat([createHash("sha256").update(new URL(site).hostname).digest(), Buffer.from([options.flags ?? 5, 0, 0, 0, 1])]);
+      const bytes = Buffer.concat([auth, createHash("sha256").update(client).digest()]);
+      return { id, rawId: id, type: "public-key" as const, clientExtensionResults: {},
+        response: { clientDataJSON: client.toString("base64url"), authenticatorData: auth.toString("base64url"), signature: sign("sha256", bytes, privateKey).toString("base64url") } };
+    };
+    return { respond, keyId };
+  }
+}
+async function setup() {
+  const f = new Fixture();
+  await f.call(bootstrap, { backendId: "backend", projectId: "project", repository: "https://example.test/repo", remote: "origin", defaultBranch: "main",
+    allowedPaths: ["src"], excludedPaths: [], ruleTargets: [], humanId: "human", humanDigest: await digest("1".repeat(64)),
+    agentId: "agent", agentDigest: await digest("2".repeat(64)), expiresAt: Date.now() + 172_800_000 });
+  const user = f.seed("users", { enabled: true, createdAt: Date.now() }) as Id<"users">;
+  const teammate = f.seed("users", { enabled: true, createdAt: Date.now() }) as Id<"users">;
+  const key = f.key(user);
+  f.currentUser = user;
+  const pilot = f.seed("ownerPilots", { deployment: "sandbox", backendId: "backend", projectId: "project", sourceCredentialId: "agent",
+    setupEnabled: true, intakeEnabled: true, issueEnabled: true, emergencyReady: true, policy: "solo_allowed", policyRevision: 1 }) as Id<"ownerPilots">;
+  const principal = { issuer: "https://issuer.test", tenant: "tenant", subject: "fixture-immutable-subject" };
+  const binding = f.seed("ownerPrincipalBindings", { pilotId: pilot, userId: user, ...principal, provenance: "protected_enrollment", revision: 1 }) as Id<"ownerPrincipalBindings">;
+  const setupIntent = async () => {
+    const prepared = await resultOf(f.call(actions.prepare, { pilotId: pilot, action: "appoint" }));
+    assert.equal(prepared.status, "control_required");
+    return prepared.intentId!;
+  };
+  const attest = (intentId: Id<"ownerIntents">) => f.seed("ownerSetupAttestations", {
+    pilotId: pilot, intentId, bindingId: binding, bindingRevision: 1, controlReceipt: "fixture-receipt", ...principal,
+    deployment: "sandbox", backendId: "backend", projectId: "project", sourceCredentialId: "agent",
+    policyRevision: 1, expiresAt: Date.now() + 300_000,
+  }) as Id<"ownerSetupAttestations">;
+  const start = async (intentId: Id<"ownerIntents">) => {
+    const review = await resultOf(f.call(actions.review, { intentId }));
+    const begun = await resultOf(f.call(actions.beginProof, { intentId, digest: review.digest! }));
+    return key.respond(begun.challenge!);
+  };
+  const appoint = async () => {
+    const intentId = await setupIntent();
+    attest(intentId);
+    const response = await start(intentId);
+    const result = await resultOf(f.call(actions.finish, { intentId, response }));
+    assert.equal(result.status, "committed");
+    return result;
+  };
+  const reviewAction = async (args: DecisionArgs) => {
+    const prepared = await resultOf(f.call(actions.prepare, { pilotId: pilot, ...args }));
+    assert.equal(prepared.status, "review");
+    return { intentId: prepared.intentId!, response: await start(prepared.intentId!) };
+  };
+  return { f, pilot, user, teammate, key, binding, setupIntent, start, attest, appoint, reviewAction };
+}
+
+test("first appointment requires trusted mapped control and a fresh, exact installed-component assertion", async () => {
+  const { f, pilot, user, binding, setupIntent, start, attest } = await setup();
+  const a = await setupIntent();
+  await assert.rejects(f.call(actions.review, { intentId: a }));
+  const attestation = attest(a);
+  f.patch(attestation, { deployment: "different-deployment" });
+  await assert.rejects(f.call(actions.review, { intentId: a }));
+  f.patch(attestation, { deployment: "sandbox" });
+  const proof = await start(a);
+  f.patch(attestation, { subject: "different-provider-principal" });
+  await assert.rejects(f.call(actions.finish, { intentId: a, response: proof }));
+  f.patch(attestation, { subject: "fixture-immutable-subject" });
+  f.patch(binding, { revision: 2 });
+  await assert.rejects(f.call(actions.finish, { intentId: a, response: proof }));
+  f.patch(binding, { revision: 1 });
+  const competing = await setupIntent();
+  attest(competing);
+  const secondProof = await start(competing);
+  const race = await Promise.allSettled([
+    f.call(actions.finish, { intentId: a, response: proof }),
+    f.call(actions.finish, { intentId: competing, response: secondProof }),
+  ]);
+  assert.equal(race.filter(value => value.status === "fulfilled").length, 1);
+  assert.equal(f.table("ownerAppointments").length, 1);
+  assert.equal(f.table("ownerAppointments")[0]!.userId, user);
+  assert.equal(f.table("identityLinks").length, 0);
+  assert.equal(f.table("mcpConnections").length, 0);
+  await assert.rejects(f.call(actions.finish, { intentId: a, response: proof }));
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: a }))).status, "committed");
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: true });
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: a }))).status, "committed");
+  f.patch(pilot, { setupEnabled: true });
+  await assert.rejects(setupIntent());
+});
+
+test("witness-required policy refuses solo setup and stale proof", async () => {
+  const { f, pilot, setupIntent, attest, start } = await setup();
+  const a = await setupIntent();
+  attest(a);
+  f.patch(pilot, { policy: "witness_required" });
+  await assert.rejects(f.call(actions.review, { intentId: a }));
+  f.patch(pilot, { policy: "solo_allowed" });
+  const response = await start(a);
+  f.patch(a, { proofExpiresAt: Date.now() - 1 });
+  await assert.rejects(f.call(actions.finish, { intentId: a, response }));
+  assert.equal(f.table("ownerAppointments").length, 0);
+});
+
+test("separate own issue, explicit activation, and exact revoke after source loss and pilot closure", async () => {
+  const { f, pilot, user, appoint, reviewAction } = await setup();
+  await appoint();
+  const decision = await reviewAction({ action: "issueOwn" });
+  const issued = await resultOf(f.call(actions.finish, decision));
+  assert.equal(issued.status, "committed");
+  assert.deepEqual(f.table("identityLinks")[0]!.scopes, ["coord:read"]);
+  assert.equal(f.table("identityLinks")[0]!.active, false);
+  assert.equal(f.table("mcpConnections").length, 0);
+  assert.equal(f.table("memberships")[0]!.active, false);
+  await f.call(activateLink, { linkId: issued.linkId!, generation: issued.generation! });
+  assert.equal(f.table("identityLinks")[0]!.active, true);
+  assert.equal(f.table("mcpConnections").length, 0);
+  const date = Date.now();
+  const resource = site + "/mcp";
+  const grantId = f.fake("fixtureGrants", { userId: user, kind: "oauth", clientId: "host", resource, scopes: ["coord:read", "coord:propose"] });
+  f.patch(grantId, { _creationTime: date });
+  const handoffId = "a".repeat(64);
+  const handoff = { id: handoffId, grantId, userId: user, clientId: "host", resource, grantCreatedAt: date,
+    originalScopes: ["coord:read", "coord:propose"], absoluteExpiresAt: date + 86_400_000,
+    createdAt: date, expiresAt: date + 600_000, state: "pending" };
+  f.seed("connectHandoffs", handoff);
+  const selection = { handoffId, linkId: issued.linkId!, generation: issued.generation! };
+  const exact = await resultOf(f.call(connect.review, selection));
+  await f.call(connect.complete, { ...selection, digest: exact.digest! });
+  assert.deepEqual(f.table("mcpConnections")[0]!.scopes, ["coord:read"]);
+  assert.equal((await resultOf(f.call(connect.status, { handoffId }))).state, "authorized_awaiting_host");
+  const unrelated = f.seed("identityLinks", { id: "control", backendId: "backend", projectId: "project", userId: user, generation: 9 });
+  const revoke = await reviewAction({ action: "revoke", linkId: issued.linkId!, generation: issued.generation! });
+  f.patch(f.find("credentials", "agent")._id, { revokedAt: Date.now() });
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: false });
+  await assert.rejects(f.call(actions.prepare, { pilotId: pilot, action: "issueOwn" }));
+  assert.equal((await resultOf(f.call(actions.finish, revoke))).status, "committed");
+  await assert.rejects(f.call(connect.status, { handoffId }));
+  const freshGrant = f.fake("fixtureGrants", { userId: user, kind: "oauth", clientId: "host", resource, scopes: ["coord:read"] });
+  f.patch(freshGrant, { _creationTime: date });
+  f.seed("connectHandoffs", { ...handoff, id: "b".repeat(64), grantId: freshGrant });
+  await assert.rejects(f.call(connect.review, { ...selection, handoffId: "b".repeat(64) }));
+  assert.equal(f.rows.get(unrelated)?.revokedAt, undefined);
+  assert.equal(f.table("identityLinks").filter(row => row.revokedAt !== undefined).length, 1);
+  assert.equal(f.table("ownerAppointments")[0]!.suspendedAt, undefined);
+});
+
+test("teammate request matching is zero-authority, stays scoped, and refuses replacement of an expired link", async () => {
+  const { f, user, pilot, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const codeResult = await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })));
+  assert(codeResult.entryCode);
+  const code = codeResult.entryCode;
+  f.currentUser = teammate;
+  const request = await resultOf(f.call(actions.requestAccess, { code, submissionId: "submission" }));
+  assert.equal(request.status, "recorded");
+  assert.equal(f.table("identityLinks").length, 0);
+  assert.equal(f.table("memberships").length, 0);
+  assert.deepEqual(await f.call(actions.requestAccess, { code, submissionId: "other_id" }), request);
+  f.currentUser = user;
+  await assert.rejects(f.call(actions.requestStatus, { requestId: request.requestId! }));
+  const wrong = await resultOf(f.call(actions.prepare, { pilotId: pilot, action: "issueTeammate", requestId: request.requestId!, reference: "0".repeat(16) }));
+  assert.equal(wrong.status, "unavailable");
+  const decision = await reviewAction({ action: "issueTeammate", requestId: request.requestId!, reference: request.reference! });
+  const old = await resultOf(f.call(installLink, { id: "old", generation: 1, userId: teammate, backendId: "backend", projectId: "project",
+    sourceCredentialId: "agent", activationExpiresAt: Date.now() + 10_000, expiresAt: Date.now() + 20_000, scopes: ["coord:read"] }));
+  f.patch(old.linkId!, { expiresAt: Date.now() - 1, projectId: "another-project" });
+  await assert.rejects(f.call(actions.finish, decision), /unrevoked link/);
+  assert.equal(f.rows.get(old.linkId!)?.revokedAt, undefined);
+  assert.equal(f.table("ownerLinkRequests")[0]!.state, "pending");
+  f.currentUser = teammate;
+  assert.equal((await resultOf(f.call(actions.withdraw, { requestId: request.requestId! }))).state, "withdrawn");
+  f.patch(request.requestId!, { purgeAt: Date.now() - 1 });
+  await f.call(actions.sweep, {});
+  assert.equal(f.table("ownerLinkRequests").length, 0);
+  assert(f.table("audit").some(row => row.operation === "ownerLinking.withdraw"));
+});
+
+test("component refuses nonmatching challenge, session, missing UV and revoked keys; fixture rolls back component and link rows", async () => {
+  const { f, key, appoint, reviewAction } = await setup();
+  await appoint();
+  const a = await reviewAction({ action: "issueOwn" });
+  const b = await reviewAction({ action: "issueOwn" });
+  await assert.rejects(f.call(actions.finish, { ...a, response: b.response }));
+  f.session = "different-session";
+  await assert.rejects(f.call(actions.finish, a));
+  f.session = "session-1";
+  const challenge = String(f.rows.get(b.intentId)?.challenge);
+  assert.equal((await resultOf(f.call(actions.finish, { ...b, response: key.respond(challenge, { flags: 1 }) }))).status, "refused");
+  f.failEffect = true;
+  await assert.rejects(f.call(actions.finish, a), /Injected effect-write/);
+  assert.equal(f.table("identityLinks").length, 0);
+  assert.equal(f.table("memberships").length, 0);
+  f.failEffect = false;
+  assert.equal((await resultOf(f.call(actions.finish, a))).status, "committed");
+  await assert.rejects(f.call(actions.finish, a));
+  const issued = f.table("identityLinks")[0]!;
+  const revoke = await reviewAction({ action: "revoke", linkId: issued._id as Id<"identityLinks">, generation: Number(issued.generation) });
+  f.rows.delete(key.keyId);
+  assert.equal((await resultOf(f.call(actions.finish, revoke))).status, "refused");
+  assert.equal(f.table("identityLinks")[0]!.revokedAt, undefined);
+});
+
+test("successful teammate proof issues one inactive link while exact unbound-grant cleanup leaves control intact", async () => {
+  const { f, pilot, user, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const code = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+  const createdAt = Date.now() - 1000;
+  const grant = { userId: teammate, kind: "oauth", clientId: "fixture-client", resource: site + "/mcp", scopes: ["coord:read"] };
+  const grantId = f.fake("fixtureGrants", grant);
+  const controlId = f.fake("fixtureGrants", grant);
+  f.patch(grantId, { _creationTime: createdAt });
+  const handoffId = "c".repeat(64);
+  const handoffRow = f.seed("connectHandoffs", { id: handoffId, attempt: 1, grantId, userId: teammate, clientId: grant.clientId, resource: grant.resource,
+    grantCreatedAt: createdAt, expiresAt: createdAt + 600_000, absoluteExpiresAt: createdAt + 86_400_000, state: "pending" });
+  f.currentUser = teammate;
+  const request = await resultOf(f.call(actions.requestAccess, { code, submissionId: "from_original", handoffId }));
+  f.currentUser = user;
+  const reviewed = await reviewAction({ action: "issueTeammate", requestId: request.requestId!, reference: request.reference! });
+  const effect = await resultOf(f.call(actions.finish, reviewed));
+  assert.equal(effect.status, "committed");
+  assert.equal(f.table("identityLinks")[0]!.userId, teammate);
+  assert.equal(f.table("identityLinks")[0]!.active, false);
+  assert.equal(f.table("mcpConnections").length, 0);
+  await assert.rejects(f.call(activateLink, { linkId: effect.linkId!, generation: effect.generation! }));
+  f.patch(handoffRow, { state: "cancelled" });
+  await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: "0".repeat(64) }));
+  const cleaned = await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId });
+  assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId }), cleaned);
+  assert.equal(f.rows.has(grantId), false);
+  assert.equal(f.rows.has(controlId), true);
+  f.currentUser = teammate;
+  await f.call(activateLink, { linkId: effect.linkId!, generation: effect.generation! });
+  assert.equal(f.table("identityLinks")[0]!.active, true);
+  assert.equal(f.table("mcpConnections").length, 0);
+});

@@ -3,6 +3,7 @@ import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import type { Value } from "convex/values";
 import { CONNECT_OFFERED_SCOPES, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE } from "../src/oauth-scopes.js";
+import { ownerLinkingPanel } from "./ownerLinking.js";
 
 type RecordValue = Record<string, unknown>;
 // active is a historical activation record, not a statement that the link is live: inForce
@@ -248,6 +249,16 @@ export async function startConnect(): Promise<void> {
   const attach = async (force = false) => { const token = await auth.fetchAccessToken({ forceRefreshToken: force }); if (!token) throw new Error("Sign in required"); client.setAuth(token); };
   const read = async (name: string, args: Record<string, Value> = {}) => { await attach(); return client.query(makeFunctionReference<"query">(name), args); };
   const mutate = async (name: string, args: Record<string, Value>) => { await attach(); return client.mutation(makeFunctionReference<"mutation">(name), args); };
+  const ownerPanel = config.ownerLinking === true ? ownerLinkingPanel({
+    read, mutate: (name, args = {}) => mutate(name, args),
+    refresh: () => refresh(generation, true),
+    handoff: () => handoffState === "pending" ? flow.handoff : undefined,
+    display,
+    assertion: async (options, signal) => {
+      const result = await navigator.credentials.get({ publicKey: requestOptions(options), signal });
+      return result instanceof PublicKeyCredential ? credentialResponse(result, false) as Record<string, Value> : null;
+    },
+  }) : null;
   const action = async (name: string, args: Record<string, Value>) => { await attach(); return client.action(makeFunctionReference<"action">(name), args); };
   const attempt = async (operation: (epoch: number) => Promise<void>) => {
     const epoch = generation; busy(true);
@@ -364,6 +375,7 @@ export async function startConnect(): Promise<void> {
   // Links and connections page independently: one section's failure or volume never
   // disables the other, and Disconnect stays reachable when link listing fails.
   const selectableLinks = new Map<string, Link>();
+  const displayedLinkIds = new Set<string>();
   const cursors: Record<Section, string | null> = { links: null, connections: null };
   const counts = { links: 0, usable: 0, pending: 0, connections: 0 };
   const footers: Record<Section, HTMLElement> = { links: document.createElement("div"), connections: document.createElement("div") };
@@ -386,7 +398,6 @@ export async function startConnect(): Promise<void> {
   // Application user ID, and an OAuth grant stays bound to whoever approves it, so a link
   // installed for another username is reached by signing that account in, never by moving
   // this grant. Copy ID is named because comparing that exact ID is the first check.
-  const otherAccount = "Choose Copy ID in the account menu above to compare this exact Application user ID with the owner link plan. If the link was installed for another username or account, start a fresh host mcp login signed in as that account: an OAuth grant stays bound to the user who approved it and cannot be moved to another Application user ID.";
   // A status this page did not expect is still reported verbatim rather than guessed at,
   // so no vocabulary assumption can turn a decided or dead request into an open step.
   const requestSentence = () => requestStep === "actionable" ? "An agent authorization request is open on this page: decide it in step 3 below."
@@ -411,7 +422,7 @@ export async function startConnect(): Promise<void> {
     if (availability() === "active") return "";
     const warning = availability() === "unavailable" ? linkListingUnavailable
       : availability() === "pending" ? "This account's project link is not active yet. Choose Activate this project link under 2. Project links, or step 4 will have no project to bind."
-      : `Application user ID ${signedInUserId} has no selectable project link, so step 4 would have nothing to bind. ${otherAccount}`;
+      : `Application user ID ${signedInUserId} has no selectable project link, so step 4 would have nothing to bind.`;
     return `Warning: ${warning}${unreadLinkPages()}`;
   };
   const pendingHandoffNote = () => availability() === "active"
@@ -420,7 +431,7 @@ export async function startConnect(): Promise<void> {
     ? `No project is selectable here while that listing is unread, so there is nothing to review or authorize yet. ${linkListingUnavailable}`
     : availability() === "pending"
       ? `A project link for this account is not active yet. Choose Activate this project link ${promoteActivation() ? "in 2. Activate project link above" : "under 2. Project links"}; this step then reads the exact connection for you automatically, with nothing further to find.${unreadLinkPages()}`
-      : `Application user ID ${signedInUserId} has no selectable project link, so there is nothing to authorize here yet. Install and activate an owner link plan for this exact ID. ${otherAccount}${unreadLinkPages()}`;
+      : `Application user ID ${signedInUserId} has no selectable project link, so there is nothing to authorize here yet. ${ownerPanel ? "Use Project access to request a read-only link in this tab." : "Ask the project owner to arrange access for this exact account."}${unreadLinkPages()}`;
   const handoffNote = (state: string) => state === "pending" ? pendingHandoffNote() : stateMessage(state);
   // The binding chrome of step 4. One hero names the exact project being connected, one
   // meta strip carries backend, agent source, generation and the approximate deadline, and a
@@ -585,7 +596,7 @@ export async function startConnect(): Promise<void> {
   const sectionNote = (key: Section, value: string) => { if (key === "links") { note("link-note", value); return; } connectionNote.textContent = value; connectionNote.hidden = !value; };
   const resetSection = (key: Section) => {
     cursors[key] = null; counts[key] = 0; footers[key].replaceChildren(); host(key).replaceChildren();
-    if (key === "links") { counts.usable = 0; counts.pending = 0; pendingActivation = undefined; selectableLinks.clear(); $("project-choice").replaceChildren(); }
+    if (key === "links") { counts.usable = 0; counts.pending = 0; pendingActivation = undefined; selectableLinks.clear(); displayedLinkIds.clear(); $("project-choice").replaceChildren(); }
     else { sectionNote("connections", ""); host(key).append(connectionNote); }
   };
   const attachFooter = (key: Section) => { host(key).append(footers[key]); };
@@ -608,6 +619,8 @@ export async function startConnect(): Promise<void> {
   const linkNote = () => sectionNote("links", counts.usable ? "Activate the exact pending generation, or choose an active link below." : cursors.links ? "No selectable project link appears on the pages read so far. Choose Show more project links to continue reading your exact recorded links." : counts.links ? "Your recorded project links are listed, but none is currently selectable. Compare the exact generation with the owner receipt in your own protected terminal; no project permission is confirmed here." : "No project link exists. Ask for a nonsecret link plan, compare this user ID, and run the protected coord connect link command in your own operator terminal. Then choose Refresh here.");
   const connectionsNote = () => { if (counts.connections) { sectionNote("connections", ""); return; } sectionNote("connections", cursors.connections ? "No connection record appears on the pages read so far. Choose Show more connections to continue reading your exact recorded connections." : "No connection record exists for this account. A host OAuth grant and exact project consent in this browser create one."); };
   function renderLink(link: PageLink, usable: boolean) {
+    if (displayedLinkIds.has(link.linkId)) return;
+    displayedLinkIds.add(link.linkId);
     counts.links++;
     const activate = usable && !link.active;
     const outcome = document.createElement("p"); outcome.className = "callout"; outcome.hidden = true;
@@ -822,6 +835,18 @@ export async function startConnect(): Promise<void> {
       }
       if (flow.handoff) { await readHandoff(epoch); if (epoch !== generation) return; }
       else { handoffStep = "absent"; handoffState = undefined; }
+      if (ownerPanel) {
+        try {
+          const issued = await ownerPanel.load();
+          if (epoch !== generation) return;
+          for (const row of issued) {
+            if (row.selectable !== true || displayedLinkIds.has(String(row.linkId))) continue;
+            renderLink({ ...row, inForce: row.active === true, expired: false, reason: null } as PageLink, true);
+          }
+          attachFooter("links");
+          if (handoffState === "pending" && !reviewed && selectableLinks.size) await autoReview(epoch);
+        } catch { /* Existing Connect listings and Disconnect remain independent. */ }
+      }
     } finally { guidanceHeld = false; }
     refreshGuidance();
   }
@@ -891,7 +916,7 @@ export async function startConnect(): Promise<void> {
   // card in its changed shape beside a different name would misstate which account is at stake.
   $("username").oninput = () => { if (!ceremony) return; ceremony = undefined; resetSignin(); };
   $("abort").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; show("abort", false); resetSignin(); busy(false); announce("Passkey interaction cancelled locally. A finish request already sent may have completed; sign in again to inspect your account. No project permission is confirmed."); };
-  $("signout").onclick = () => { generation++; controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activationDrawer = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("activate-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
+  $("signout").onclick = () => { generation++; ownerPanel?.reset(); controller?.abort(); controller = undefined; ceremony = undefined; reviewed = undefined; reviewedTuple = undefined; reviewFailure = false; reviewToken++; flow = {}; returnClientUrl = undefined; signedInUserId = ""; oauthRequest = undefined; clientLabel = ""; requestStep = "absent"; requestStatus = ""; handoffStep = "absent"; handoffState = undefined; linksUnavailable = false; connectionsUnavailable = false; drawerOpen = false; activationDrawer = false; activeTab = "connections"; tabChosen = false; sessionStorage.removeItem(flowKey); client.clearAuth(); for (const id of ["identity", "oauth", "handoff", "activate-link", "secondary", "abort", "review", "complete", "handoff-actions"]) show(id, false); ($("identity") as HTMLDetailsElement).open = false; text("user-id", ""); text("user-id-full", ""); resetSection("links"); resetSection("connections"); note("link-note", "Loading your exact project links…"); text("binding", ""); text("oauth-details", ""); note("review-error", ""); note("activate-error", ""); note("step-progress", ""); note("copy-note", ""); note("oauth-note", ""); show("oauth-next", false); resetSignin(); showPicker(false); show("signin", true); busy(true); const signOut = auth.signOut(); clearTokens(); sessionChange = sessionChange.catch(() => undefined).then(() => signOut).finally(() => { clearTokens(); busy(false); }); announce("Signed out locally. This does not disconnect existing agent grants. Previously submitted actions may have completed; sign in again to inspect authoritative status."); };
   $("refresh").onclick = () => { void attempt(epoch => refresh(epoch, true)); };
   // Copying is local and reads only the displayed public identifier, so it stays outside
   // attempt and never claims a server outcome. It copies the exact full ID rather than the
@@ -956,6 +981,6 @@ export async function startConnect(): Promise<void> {
   await auth.init();
   if (auth.getSnapshot().isAuthenticated) await attempt(epoch => refresh(epoch));
   else { announce(""); resetSignin(); }
-  window.addEventListener("pagehide", () => { generation++; controller?.abort(); auth.dispose(); });
+  window.addEventListener("pagehide", () => { generation++; controller?.abort(); ownerPanel?.reset(); auth.dispose(); });
 }
 if (typeof document !== "undefined") void startConnect().catch(() => { announce("Connect is unavailable. Use the exact protected link from your trusted deployment and retry; no permission is confirmed."); });

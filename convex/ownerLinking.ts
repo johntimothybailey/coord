@@ -1,0 +1,482 @@
+import { v } from "convex/values";
+import { components } from "./_generated/api.js";
+import { bounded, canonical, digest, fail, stableId } from "./auth.js";
+import { currentGrant, currentLink, installIdentityLink, isOAuth, revokeExactLink, sessionUser } from "./oauthAuthority.js";
+import { ownerAction } from "./ownerLinkingSchema.js";
+import { internalMutation, mutation, query } from "./server.js";
+import type { Doc, MutationCtx, QueryCtx } from "./server.js";
+import { decode64, encode64, randomChallenge } from "../src/passkeys.js";
+
+const hour = 3600_000;
+const day = 24 * hour;
+const proofWindow = 120_000;
+const intentWindow = 600_000;
+const maxQueue = 25;
+const proofPurpose = "coord-owner-linking-v1";
+type Ctx = QueryCtx | MutationCtx;
+type Pilot = Doc<"ownerPilots">;
+type Intent = Doc<"ownerIntents">;
+type UserId = Doc<"users">["_id"];
+type Request = Doc<"ownerLinkRequests">;
+type SetupEvidence = NonNullable<Awaited<ReturnType<typeof mappedControl>>>;
+const issueActions = ["issueOwn", "issueTeammate"] as const;
+const missing = () => fail("FORBIDDEN", "Owner linking unavailable");
+const stale = () => fail("IDEMPOTENCY_CONFLICT", "Review changed; read status and prepare a fresh review");
+const live = (until: number | undefined) => typeof until === "number" && Number.isFinite(until) && until > Date.now();
+const stateOf = (request: Request) => request.state === "pending" && !live(request.expiresAt) ? "expired" : request.state;
+const origin = () => {
+  const configured = process.env.CONVEX_SITE_URL;
+  const site = configured && new URL(configured);
+  if (!site || site.protocol !== "https:" || site.origin !== configured) return missing();
+  return site;
+};
+async function browser(ctx: Ctx) {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity?.subject) return missing();
+  return { userId: (await sessionUser(ctx))._id, session: identity.subject };
+}
+async function pilotById(ctx: Ctx, id: Pilot["_id"]) {
+  const pilot = await ctx.db.get(id);
+  if (!pilot) return missing();
+  const exact = await ctx.db.query("ownerPilots").withIndex("by_target", q => q.eq("deployment", pilot.deployment).eq("backendId", pilot.backendId).eq("projectId", pilot.projectId)).unique();
+  if (exact?._id !== id) return missing();
+  return pilot;
+}
+const appointment = (ctx: Ctx, pilot: Pilot) => ctx.db.query("ownerAppointments").withIndex("by_target", q => q.eq("deployment", pilot.deployment).eq("backendId", pilot.backendId).eq("projectId", pilot.projectId)).unique();
+async function owner(ctx: Ctx, pilot: Pilot, userId: UserId) {
+  const row = await appointment(ctx, pilot);
+  if (!row || row.pilotId !== pilot._id || row.userId !== userId || row.suspendedAt !== undefined) return missing();
+  return row;
+}
+async function sourceFor(ctx: Ctx, pilot: Pilot) {
+  const project = await ctx.db.query("projects").withIndex("by_stable_id", q => q.eq("id", pilot.projectId)).unique();
+  const meta = await ctx.db.query("metadata").withIndex("by_backend", q => q.eq("backendId", pilot.backendId)).unique();
+  const source = await ctx.db.query("credentials").withIndex("by_stable_id", q => q.eq("id", pilot.sourceCredentialId)).unique();
+  if (!project || project.backendId !== pilot.backendId || !meta || meta.writersPaused ||
+      !source || source.backendId !== pilot.backendId || !source.projectIds.includes(pilot.projectId) ||
+      source.role !== "agent" || isOAuth(source) || source.revokedAt !== undefined || source.lapsedAt !== undefined || !live(source.expiresAt)) return missing();
+  return { project: { repository: project.repository, remote: project.remote, defaultBranch: project.defaultBranch, policyVersion: project.policyVersion, configVersion: project.configVersion ?? null },
+    source: { id: source.id, documentId: source._id, memberId: source.memberId, expiresAt: source.expiresAt } };
+}
+async function audit(ctx: MutationCtx, pilot: Pilot, actorId: string, operation: string, recordId: string, detail = "accepted") {
+  await ctx.db.insert("audit", { projectId: pilot.projectId, actorId, operation: "ownerLinking." + operation, requestId: recordId, recordId, detail, at: Date.now() });
+}
+async function exactHandoff(ctx: Ctx, handoffId: string, userId: UserId) {
+  if (!/^[a-f0-9]{64}$/.test(handoffId)) return null;
+  const handoff = await ctx.db.query("connectHandoffs").withIndex("by_stable_id", q => q.eq("id", handoffId)).unique();
+  if (handoff?.userId !== userId || handoff.state !== "pending" || !live(handoff.expiresAt) || !live(handoff.absoluteExpiresAt)) return null;
+  try {
+    const grant = await currentGrant(ctx, userId, handoff.grantId);
+    return grant.clientId === handoff.clientId && grant.resource === handoff.resource && grant._creationTime === handoff.grantCreatedAt ? handoff : null;
+  } catch { return null; }
+}
+async function recordPilotHandoff(ctx: MutationCtx, pilot: Pilot, handoff: Doc<"connectHandoffs">) {
+  const row = await ctx.db.query("ownerPilotHandoffs").withIndex("by_handoff", q => q.eq("handoffId", handoff.id)).unique();
+  if (row) {
+    if (row.pilotId !== pilot._id || row.userId !== handoff.userId || row.grantId !== handoff.grantId || row.cleanedAt !== undefined) return missing();
+    return;
+  }
+  await ctx.db.insert("ownerPilotHandoffs", { pilotId: pilot._id, handoffId: handoff.id, userId: handoff.userId, grantId: handoff.grantId });
+}
+async function throttle(ctx: MutationCtx, key: string, limit: number) {
+  const row = await ctx.db.query("ownerLinkingLimits").withIndex("by_key", q => q.eq("key", key)).unique();
+  const now = Date.now();
+  if (row && row.resetAt > now) {
+    if (row.attempts >= limit) return false;
+    await ctx.db.patch(row._id, { attempts: row.attempts + 1 });
+  } else if (row) await ctx.db.patch(row._id, { resetAt: now + hour, attempts: 1 });
+  else await ctx.db.insert("ownerLinkingLimits", { key, resetAt: now + hour, attempts: 1 });
+  return true;
+}
+async function ownLinkView(ctx: Ctx, linkId: Doc<"identityLinks">["_id"], userId: UserId) {
+  const link = await ctx.db.get(linkId);
+  if (!link || link.userId !== userId) return null;
+  let selectable = false;
+  try { await currentLink(ctx, link, false); selectable = link.active || live(link.activationExpiresAt); } catch { /* history remains useful */ }
+  return { linkId, generation: link.generation, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: link.sourceCredentialId,
+    activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt, scopes: link.scopes, active: link.active,
+    revoked: link.revokedAt !== undefined, selectable };
+}
+const requestView = (row: Request) => ({ requestId: row._id, state: stateOf(row), expiresAt: row.expiresAt,
+  ...(stateOf(row) === "pending" ? { reference: row.reference } : {}) });
+export const requestAccess = mutation({
+  args: { code: v.string(), submissionId: v.string(), handoffId: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const userId = (await sessionUser(ctx))._id;
+    const unavailable = { status: "unavailable" as const };
+    // Returning refusal commits throttling. A caller cannot reset it by provoking a throw.
+    if (!(await throttle(ctx, `owner-request:${userId}`, 15)) || !/^[A-Za-z0-9_-]{22,64}$/.test(args.code)) return unavailable;
+    stableId(args.submissionId);
+    const handoff = args.handoffId ? await exactHandoff(ctx, args.handoffId, userId) : null;
+    if (args.handoffId && !handoff) return unavailable;
+    const entryHash = await digest(args.code);
+    const pilot = await ctx.db.query("ownerPilots").withIndex("by_entry", q => q.eq("entryHash", entryHash)).unique();
+    if (!pilot) return unavailable;
+    if (!(await throttle(ctx, `owner-entry:${pilot._id}`, 100))) return unavailable;
+    const previous = await ctx.db.query("ownerLinkRequests").withIndex("by_submission", q => q.eq("userId", userId).eq("submissionId", args.submissionId)).unique();
+    if (previous) return previous.pilotId === pilot._id ? { status: "recorded" as const, ...requestView(previous) } : unavailable;
+    if (!pilot.intakeEnabled || !pilot.emergencyReady || !live(pilot.entryExpiresAt)) return unavailable;
+    const appointed = await appointment(ctx, pilot);
+    if (!appointed || appointed.pilotId !== pilot._id || appointed.suspendedAt !== undefined || appointed.userId === userId) return unavailable;
+    const queued = ctx.db.query("ownerLinkRequests").withIndex("by_pending_user", q => q.eq("pilotId", pilot._id).eq("userId", userId).eq("state", "pending").gt("expiresAt", Date.now()));
+    const pending = await queued.unique();
+    if (pending) {
+      if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+      return { status: "recorded" as const, ...requestView(pending) };
+    }
+    const queue = await ctx.db.query("ownerLinkRequests").withIndex("by_queue", q => q.eq("pilotId", pilot._id).eq("state", "pending").gt("expiresAt", Date.now())).take(maxQueue);
+    if (queue.length >= maxQueue) return unavailable;
+    const now = Date.now();
+    const row = { pilotId: pilot._id, userId, submissionId: args.submissionId, reference: randomChallenge().slice(0, 16),
+      state: "pending" as const, revision: 1, expiresAt: now + day, purgeAt: now + 7 * day };
+    const id = await ctx.db.insert("ownerLinkRequests", row);
+    if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+    await audit(ctx, pilot, userId, "request", id);
+    return { status: "recorded" as const, requestId: id, state: row.state, expiresAt: row.expiresAt, reference: row.reference };
+  },
+});
+export const withdraw = mutation({ args: { requestId: v.id("ownerLinkRequests") }, handler: async (ctx, args) => {
+  const user = await sessionUser(ctx);
+  const row = await ctx.db.get(args.requestId);
+  if (!row || row.userId !== user._id) return missing();
+  if (stateOf(row) !== "pending") return requestView(row);
+  const pilot = await pilotById(ctx, row.pilotId);
+  await ctx.db.patch(row._id, { state: "withdrawn", revision: row.revision + 1 });
+  await audit(ctx, pilot, user._id, "withdraw", row._id);
+  return requestView({ ...row, state: "withdrawn" });
+} });
+export const requestStatus = query({ args: { requestId: v.id("ownerLinkRequests") }, handler: async (ctx, args) => {
+  const user = await sessionUser(ctx);
+  const row = await ctx.db.get(args.requestId);
+  if (!row || row.userId !== user._id) return missing();
+  return { ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, user._id) : null };
+} });
+export const dashboard = query({ args: {}, handler: async ctx => {
+  const userId = (await sessionUser(ctx))._id;
+  const own = await ctx.db.query("ownerLinkRequests").withIndex("by_user", q => q.eq("userId", userId)).order("desc").take(maxQueue);
+  const appointments = await ctx.db.query("ownerAppointments").withIndex("by_user", q => q.eq("userId", userId)).take(2);
+  const owned = appointments.length === 1 && appointments[0]!.suspendedAt === undefined ? appointments[0] : undefined;
+  const pilot = owned ? await pilotById(ctx, owned.pilotId) : null;
+  const requests = pilot ? await ctx.db.query("ownerLinkRequests").withIndex("by_queue", q => q.eq("pilotId", pilot._id).eq("state", "pending").gt("expiresAt", Date.now())).take(maxQueue) : [];
+  const issued = pilot ? await ctx.db.query("ownerIssuedLinks").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").take(maxQueue) : [];
+  const effects = pilot ? await ctx.db.query("ownerEffects").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").take(10) : [];
+  return {
+    own: await Promise.all(own.map(async row => ({ ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, userId) : null }))),
+    ownIssued: await Promise.all(issued.map(row => ownLinkView(ctx, row.linkId, userId))),
+    owner: pilot ? { pilotId: pilot._id, projectId: pilot.projectId, canIssue: pilot.issueEnabled && pilot.emergencyReady,
+      canOpenEntry: pilot.intakeEnabled && pilot.emergencyReady,
+      recent: effects.filter(row => row.actorId === userId).map(row => ({
+        intentId: row.intentId, action: row.action, at: row.at, generation: row.generation ?? null,
+      })),
+      requests: await Promise.all(requests.map(async row => ({
+        ...requestView(row), account: await ctx.runQuery(components.authUsername.public.getUsername, { userId: row.userId }),
+        accountReference: (await digest(row.userId)).slice(0, 12),
+      }))),
+      links: await Promise.all(issued.map(async row => {
+        const link = await ctx.db.get(row.linkId);
+        return { linkId: row.linkId, generation: row.generation, active: link?.active ?? false, revoked: link?.revokedAt !== undefined, expiresAt: link?.expiresAt ?? 0 };
+      })) } : null,
+  };
+} });
+
+async function mappedControl(ctx: Ctx, pilot: Pilot, intent: Intent) {
+  // This build has no qualified entry point to create a provider attestation,
+  // mapping or witness. Reading existing trusted records is not provider auth.
+  if (!pilot.setupEnabled || !pilot.emergencyReady || (pilot.policy !== "solo_allowed" && pilot.policy !== "witness_required") ||
+      !Number.isSafeInteger(pilot.policyRevision) || pilot.policyRevision < 1 || await appointment(ctx, pilot)) return missing();
+  const record = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", intent._id)).unique();
+  if (!record || record.pilotId !== pilot._id || record.deployment !== pilot.deployment || record.backendId !== pilot.backendId ||
+      record.projectId !== pilot.projectId || record.sourceCredentialId !== pilot.sourceCredentialId || !record.controlReceipt ||
+      record.policyRevision !== pilot.policyRevision || !live(record.expiresAt) || record.retiredAt !== undefined) return missing();
+  const binding = await ctx.db.query("ownerPrincipalBindings").withIndex("by_user", q => q.eq("pilotId", pilot._id).eq("userId", intent.userId)).unique();
+  if (!binding || binding._id !== record.bindingId || binding.revision !== record.bindingRevision || binding.retiredAt !== undefined ||
+      binding.issuer !== record.issuer || binding.tenant !== record.tenant || binding.subject !== record.subject) return missing();
+  const principal = await ctx.db.query("ownerPrincipalBindings").withIndex("by_principal", q => q.eq("pilotId", pilot._id).eq("issuer", binding.issuer).eq("tenant", binding.tenant).eq("subject", binding.subject)).unique();
+  if (principal?._id !== binding._id) return missing();
+  return { record, binding };
+}
+async function appointmentReview(ctx: Ctx, pilot: Pilot, intent: Intent, { record, binding }: SetupEvidence) {
+  const { source, project } = await sourceFor(ctx, pilot);
+  const action = { role: "owner" as const, neverAppointed: true, source, project, account: intent.userId, deployment: pilot.deployment,
+    backendId: pilot.backendId, projectId: pilot.projectId, policy: pilot.policy, policyRevision: pilot.policyRevision,
+    binding: { id: binding._id, revision: binding.revision, issuer: binding.issuer, tenant: binding.tenant, subject: binding.subject,
+      provenance: binding.provenance, organizationPerson: binding.organizationPerson ?? null },
+    control: { id: record._id, receipt: record.controlReceipt, expiresAt: record.expiresAt } };
+  const witness = record.witness;
+  if (pilot.policy === "witness_required") {
+    const expected = await digest(canonical({ version: 1, purpose: "first-owner-witness", intentId: intent._id, action }));
+    if (!witness || !live(witness.expiresAt) || witness.retiredAt !== undefined || witness.appointmentDigest !== expected) return missing();
+    const signer = await ctx.db.get(witness.bindingId);
+    const user = signer && await ctx.db.get(signer.userId);
+    if (!signer || signer.pilotId !== pilot._id || signer.retiredAt !== undefined || signer.revision !== witness.bindingRevision ||
+        !signer.witnessAuthorized || !signer.organizationPerson || !binding.organizationPerson || signer.organizationPerson === binding.organizationPerson ||
+        signer.userId === binding.userId || !user?.enabled || user.disabledAt !== undefined ||
+        (signer.issuer === binding.issuer && signer.tenant === binding.tenant && signer.subject === binding.subject)) return missing();
+  }
+  const requiredWitness = pilot.policy === "witness_required" ? witness! : null;
+  return { action, witness: requiredWitness, deadline: Math.min(record.expiresAt, requiredWitness?.expiresAt ?? Infinity) };
+}
+
+async function exactIssued(ctx: Ctx, pilot: Pilot, linkId: Doc<"identityLinks">["_id"], generation: number) {
+  const marker = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", linkId)).unique();
+  const link = await ctx.db.get(linkId);
+  if (!link || !marker || marker.pilotId !== pilot._id || marker.generation !== generation || link.generation !== generation ||
+      link.backendId !== pilot.backendId || link.projectId !== pilot.projectId) return missing();
+  return link;
+}
+async function plan(ctx: Ctx, intent: Intent) {
+  const pilot = await pilotById(ctx, intent.pilotId);
+  if (!live(intent.expiresAt)) return stale();
+  const base = { version: 1, action: intent.action, id: intent._id, actor: intent.userId, session: intent.session,
+    deployment: pilot.deployment, backendId: pilot.backendId, projectId: pilot.projectId, expiry: intent.expiresAt };
+  if (intent.action === "appoint") {
+    const qualification = await mappedControl(ctx, pilot, intent);
+    const reviewed = await appointmentReview(ctx, pilot, intent, qualification);
+    return { pilot, tuple: { ...base, appointment: reviewed.action, witness: reviewed.witness },
+      view: { action: intent.action, deployment: pilot.deployment, projectId: pilot.projectId, backendId: pilot.backendId, account: intent.userId,
+        role: "owner", sourceAgent: reviewed.action.source.memberId, policy: pilot.policy,
+        providerReference: (await digest(canonical(reviewed.action.binding))).slice(0, 12) },
+      deadline: reviewed.deadline, qualification };
+  }
+  const appointed = await owner(ctx, pilot, intent.userId);
+  if (intent.action === "openEntry") {
+    if (!pilot.intakeEnabled || !pilot.emergencyReady) return missing();
+    const view = { action: intent.action, projectId: pilot.projectId, expiresAt: intent.termsAt + day,
+      effect: "Create a request-only code and retire the previous code. A request grants no access." };
+    return { pilot, tuple: { ...base, owner: appointed._id, policyRevision: pilot.policyRevision,
+      previousEntry: pilot.entryHash ?? null, view }, view, deadline: intent.expiresAt, entryExpiresAt: view.expiresAt };
+  }
+  // Revoke reads retained provenance independently of the live source, recipient, and intake.
+  if (intent.action === "revoke" && intent.linkId && intent.generation !== undefined) {
+    const link = await exactIssued(ctx, pilot, intent.linkId, intent.generation);
+    if (link.revokedAt !== undefined) return stale();
+    const view = { action: intent.action, projectId: pilot.projectId, backendId: pilot.backendId, account: link.userId, linkId: link._id,
+      generation: link.generation, scopes: link.scopes, activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt,
+      sourceCredentialId: link.sourceCredentialId,
+      effect: "Cut off all project access derived from this generation" };
+    return { pilot, tuple: { ...base, owner: appointed._id, link, view }, view, deadline: intent.expiresAt, revoke: { linkId: link._id, generation: link.generation } };
+  }
+  const request = intent.requestId ? await ctx.db.get(intent.requestId) : null;
+  if (intent.action === "deny" || intent.action === "issueTeammate") {
+    if (!request || request.pilotId !== pilot._id || request.userId === intent.userId || stateOf(request) !== "pending") return stale();
+  }
+  if (intent.action === "deny" && request) {
+    const view = { action: intent.action, projectId: pilot.projectId, account: request.userId, requestId: request._id };
+    return { pilot, tuple: { ...base, owner: appointed._id, request: { id: request._id, revision: request.revision }, view }, view,
+      deadline: request.expiresAt, deny: request };
+  }
+  if (!pilot.issueEnabled || !pilot.emergencyReady || !issueActions.some(action => action === intent.action)) return missing();
+  if (intent.action === "issueTeammate" && (!request || !intent.referenceHash || await digest(request.reference) !== intent.referenceHash)) return missing();
+  const recipient = request?.userId ?? intent.userId;
+  const user = await ctx.db.get(recipient);
+  if (!user?.enabled || user.disabledAt !== undefined) return missing();
+  const { project, source } = await sourceFor(ctx, pilot);
+  const last = await ctx.db.query("identityLinks").withIndex("by_user_backend_generation", q => q.eq("userId", recipient).eq("backendId", pilot.backendId)).order("desc").first();
+  const existing = await ctx.db.query("identityLinks").withIndex("by_user_backend_revoked", q => q.eq("userId", recipient).eq("backendId", pilot.backendId).eq("revokedAt", undefined)).first();
+  if (existing) fail("IDEMPOTENCY_CONFLICT", "An unrevoked link already exists for this account and backend");
+  const expiresAt = Math.min(intent.termsAt + day, Math.floor(source.expiresAt));
+  const activationExpiresAt = Math.min(intent.termsAt + hour, expiresAt);
+  if (!live(activationExpiresAt)) return stale();
+  const link = { id: `pilot_${intent._id}`, generation: (last?.generation ?? 0) + 1, userId: recipient, backendId: pilot.backendId,
+    projectId: pilot.projectId, sourceCredentialId: source.id, activationExpiresAt, expiresAt, scopes: ["coord:read"] };
+  const view = { ...link, action: intent.action, project, scope: "Project read only", account: recipient, sourceAgent: source.memberId,
+    ...(request ? { requestId: request._id, matched: true } : {}) };
+  return { pilot, tuple: { ...base, owner: appointed._id, policyRevision: pilot.policyRevision, project, source, link,
+    request: request ? { id: request._id, revision: request.revision, referenceHash: intent.referenceHash!, matchedAt: intent.termsAt } : null },
+    view, deadline: Math.min(intent.expiresAt, activationExpiresAt, request?.expiresAt ?? Infinity), issue: { link, request } };
+}
+
+const selector = { intentId: v.id("ownerIntents") };
+async function ownIntent(ctx: Ctx, intentId: Intent["_id"]) {
+  const who = await browser(ctx);
+  const intent = await ctx.db.get(intentId);
+  if (!intent || intent.userId !== who.userId || intent.session !== who.session) return missing();
+  return intent;
+}
+export const prepare = mutation({
+  args: { pilotId: v.id("ownerPilots"), action: ownerAction, requestId: v.optional(v.id("ownerLinkRequests")),
+    reference: v.optional(v.string()), linkId: v.optional(v.id("identityLinks")), generation: v.optional(v.number()), handoffId: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    const who = await browser(ctx);
+    const pilot = await pilotById(ctx, args.pilotId);
+    if (args.action === "appoint") {
+      if (!pilot.setupEnabled || !pilot.emergencyReady || await appointment(ctx, pilot)) return missing();
+      await sourceFor(ctx, pilot);
+    } else await owner(ctx, pilot, who.userId);
+    const isRequest = args.action === "issueTeammate" || args.action === "deny";
+    const isRevoke = args.action === "revoke";
+    const handoff = args.handoffId && args.action === "issueOwn" ? await exactHandoff(ctx, args.handoffId, who.userId) : null;
+    if (Boolean(args.requestId) !== isRequest || Boolean(args.reference) !== (args.action === "issueTeammate") ||
+        Boolean(args.linkId) !== isRevoke || (args.generation !== undefined) !== isRevoke ||
+        (args.handoffId && !handoff)) return missing();
+    if (!await throttle(ctx, `owner-review:${who.userId}`, 40)) return { status: "unavailable" as const };
+    let referenceHash: string | undefined;
+    if (args.action === "issueTeammate") {
+      const request = args.requestId && await ctx.db.get(args.requestId);
+      if (!request || request.pilotId !== pilot._id || request.userId === who.userId || stateOf(request) !== "pending" ||
+          !args.reference || !/^[A-Za-z0-9_-]{16}$/.test(args.reference) || args.reference !== request.reference) return { status: "unavailable" as const };
+      referenceHash = await digest(args.reference);
+    }
+    const now = Date.now();
+    const intentId = await ctx.db.insert("ownerIntents", { ...who, pilotId: pilot._id, action: args.action, termsAt: now, expiresAt: now + intentWindow,
+      ...(args.requestId ? { requestId: args.requestId } : {}), ...(args.linkId ? { linkId: args.linkId, generation: args.generation! } : {}),
+      ...(referenceHash ? { referenceHash } : {}) });
+    if (args.action === "appoint") return { status: "control_required" as const, intentId, account: who.userId, deployment: pilot.deployment, projectId: pilot.projectId };
+    const intent = (await ctx.db.get(intentId))!;
+    const reviewed = await plan(ctx, intent);
+    if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+    return { status: "review" as const, intentId, digest: await digest(canonical(reviewed.tuple)), review: reviewed.view };
+  },
+});
+export const review = query({ args: selector, handler: async (ctx, args) => {
+  const intent = await ownIntent(ctx, args.intentId);
+  const reviewed = await plan(ctx, intent);
+  return { status: "review" as const, intentId: intent._id, digest: await digest(canonical(reviewed.tuple)), review: reviewed.view };
+} });
+export const beginProof = mutation({ args: { ...selector, digest: v.string() }, handler: async (ctx, args) => {
+  const intent = await ownIntent(ctx, args.intentId);
+  if (intent.challenge !== undefined) return stale();
+  const reviewed = await plan(ctx, intent);
+  if (args.digest !== await digest(canonical(reviewed.tuple))) return stale();
+  const rp = origin();
+  const purpose = intent.action === "appoint" ? "coord-first-owner-v1" : proofPurpose;
+  const native = await ctx.runMutation(components.authPasskey.authentication.startAuthentication, { userId: intent.userId, purpose });
+  if (!native.allowCredentials.length || native.allowCredentials.length > 32 || native.challenge.byteLength !== 32) return missing();
+  const challenge = encode64(new Uint8Array(native.challenge));
+  const proofExpiresAt = Math.min(Date.now() + proofWindow, intent.expiresAt, reviewed.deadline);
+  if (!live(proofExpiresAt)) return stale();
+  await ctx.db.patch(intent._id, { challenge, reviewDigest: args.digest, proofExpiresAt });
+  return { challenge, rpId: rp.hostname, timeout: proofExpiresAt - Date.now(), userVerification: "required" as const,
+    allowCredentials: native.allowCredentials.map(key => ({ type: "public-key" as const, id: encode64(new Uint8Array(key.id)), transports: key.transports ?? [] })) };
+} });
+const assertion = v.object({ id: v.string(), rawId: v.string(), type: v.literal("public-key"), clientExtensionResults: v.object({}),
+  response: v.object({ clientDataJSON: v.string(), authenticatorData: v.string(), signature: v.string(), userHandle: v.optional(v.string()) }) });
+export const finish = mutation({ args: { ...selector, response: assertion }, handler: async (ctx, args) => {
+  const intent = await ownIntent(ctx, args.intentId);
+  if (!intent.challenge || !intent.reviewDigest || !live(intent.proofExpiresAt)) return stale();
+  const reviewed = await plan(ctx, intent);
+  if (await digest(canonical(reviewed.tuple)) !== intent.reviewDigest) return stale();
+  const rp = origin();
+  const { response } = args;
+  for (const [name, value] of Object.entries({ ...response.response, id: response.id, rawId: response.rawId })) bounded(value, 8192, name);
+  try {
+    const bytes = decode64(response.response.clientDataJSON, 8192);
+    const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (data?.challenge !== intent.challenge || data.origin !== rp.origin || data.type !== "webauthn.get" ||
+        (data.crossOrigin !== undefined && data.crossOrigin !== false) || data.topOrigin !== undefined || response.id !== response.rawId) return missing();
+  } catch { return missing(); }
+  const purpose = intent.action === "appoint" ? "coord-first-owner-v1" : proofPurpose;
+  const proof = await ctx.runMutation(components.authPasskey.authentication.finishAuthentication, {
+    purpose, expectedOrigin: rp.origin, expectedRpId: rp.hostname, response,
+  });
+  if (!proof.success || proof.userId !== intent.userId) {
+    // Commit the consumed challenge on an ordinary proof refusal; ask for fresh review.
+    await ctx.db.delete(intent._id);
+    if ("qualification" in reviewed && reviewed.qualification) await ctx.db.delete(reviewed.qualification.record._id);
+    return { status: "refused" as const };
+  }
+  const result: { linkId?: Doc<"identityLinks">["_id"]; generation?: number; appointmentId?: Doc<"ownerAppointments">["_id"] } = {};
+  let entryCode: string | undefined;
+  let recipientId: UserId | undefined;
+  let controlReceipt: string | undefined;
+  if ("qualification" in reviewed && reviewed.qualification) {
+    const { record, binding } = reviewed.qualification;
+    const { pilot } = reviewed;
+    result.appointmentId = await ctx.db.insert("ownerAppointments", {
+      pilotId: pilot._id, deployment: pilot.deployment, backendId: pilot.backendId, projectId: pilot.projectId,
+      userId: intent.userId, bindingId: binding._id, appointedAt: Date.now(),
+    });
+    controlReceipt = record.controlReceipt;
+    await ctx.db.delete(record._id);
+  } else if ("entryExpiresAt" in reviewed && reviewed.entryExpiresAt !== undefined) {
+    entryCode = randomChallenge();
+    await ctx.db.patch(reviewed.pilot._id, { entryHash: await digest(entryCode), entryExpiresAt: reviewed.entryExpiresAt });
+  } else if ("issue" in reviewed && reviewed.issue) {
+    const { link, request } = reviewed.issue;
+    const installed = await installIdentityLink(ctx, link, "createOnly");
+    await ctx.db.insert("ownerIssuedLinks", { pilotId: reviewed.pilot._id, ...installed });
+    if (request) await ctx.db.patch(request._id, { state: "issued", revision: request.revision + 1, linkId: installed.linkId });
+    recipientId = link.userId;
+    Object.assign(result, installed);
+  } else if ("revoke" in reviewed && reviewed.revoke) {
+    await revokeExactLink(ctx, reviewed.revoke, false);
+    Object.assign(result, reviewed.revoke);
+  } else if ("deny" in reviewed && reviewed.deny) {
+    await ctx.db.patch(reviewed.deny._id, { state: "denied", revision: reviewed.deny.revision + 1 });
+    recipientId = reviewed.deny.userId;
+  } else return missing();
+  const receipt = { ...result, intentId: intent._id, pilotId: reviewed.pilot._id, actorId: intent.userId, action: intent.action, at: Date.now() };
+  await ctx.db.insert("ownerEffects", { ...receipt, reviewDigest: intent.reviewDigest,
+    ...(intent.requestId ? { requestId: intent.requestId } : {}), ...(recipientId ? { recipientId } : {}), ...(controlReceipt ? { controlReceipt } : {}) });
+  await audit(ctx, reviewed.pilot, intent.userId, intent.action, intent._id, intent.action === "issueTeammate" ? "trusted-channel match attested" : "verified passkey");
+  await ctx.db.delete(intent._id);
+  return { status: "committed" as const, ...receipt, ...(entryCode ? { entryCode } : {}) };
+} });
+export const receipt = query({ args: selector, handler: async (ctx, args) => {
+  const who = await browser(ctx);
+  const record = await ctx.db.query("ownerEffects").withIndex("by_intent", q => q.eq("intentId", args.intentId)).unique();
+  if (!record) {
+    const intent = await ctx.db.get(args.intentId);
+    return { status: intent?.userId === who.userId && live(intent.expiresAt) ? "pending" as const : "unavailable" as const };
+  }
+  if (record.actorId !== who.userId) return missing();
+  const pilot = await pilotById(ctx, record.pilotId);
+  const appointed = await appointment(ctx, pilot);
+  if (appointed?.userId !== who.userId || (record.action !== "appoint" && appointed.suspendedAt !== undefined)) return missing();
+  const link = record.linkId ? await ctx.db.get(record.linkId) : null;
+  return { status: "committed" as const, action: record.action, at: record.at, projectId: pilot.projectId, linkId: record.linkId ?? null,
+    generation: record.generation ?? null, revoked: link?.revokedAt !== undefined, active: link?.active ?? false,
+    expiresAt: link?.expiresAt ?? null, suspended: appointed.suspendedAt !== undefined };
+} });
+export const cancel = mutation({ args: selector, handler: async (ctx, args) => {
+  const intent = await ownIntent(ctx, args.intentId);
+  const attestation = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", intent._id)).unique();
+  if (attestation) await ctx.db.delete(attestation._id);
+  await ctx.db.delete(intent._id);
+  return { status: "cancelled" as const };
+} });
+
+// Server-only containment. It never creates authority or clears the appointment marker.
+// Revoke the identified generations separately via the existing exact deployment-owner fallback.
+export const closePilot = internalMutation({ args: { pilotId: v.id("ownerPilots"), closeOwnership: v.boolean() }, handler: async (ctx, args) => {
+  const pilot = await pilotById(ctx, args.pilotId);
+  const row = await appointment(ctx, pilot);
+  await ctx.db.patch(pilot._id, { setupEnabled: false, intakeEnabled: false, issueEnabled: false, entryHash: undefined, entryExpiresAt: undefined });
+  const suspending = args.closeOwnership && row && row.suspendedAt === undefined;
+  if (suspending) await ctx.db.patch(row._id, { suspendedAt: Date.now() });
+  if (suspending || pilot.setupEnabled || pilot.intakeEnabled || pilot.issueEnabled || pilot.entryHash !== undefined) await audit(ctx, pilot, "deployment_owner", "closePilot", pilot._id);
+  return { closed: true, suspended: Boolean(row && (row.suspendedAt !== undefined || args.closeOwnership)) };
+} });
+// Operator cleanup is limited to an exactly recorded pilot handoff with no project
+// consent. Bound grants remain subject to the recipient's Disconnect flow.
+export const cleanUnboundGrant = internalMutation({ args: { pilotId: v.id("ownerPilots"), handoffId: v.string() }, handler: async (ctx, args) => {
+  if (!/^[a-f0-9]{64}$/.test(args.handoffId)) return missing();
+  const pilot = await pilotById(ctx, args.pilotId);
+  const row = await ctx.db.query("ownerPilotHandoffs").withIndex("by_handoff", q => q.eq("handoffId", args.handoffId)).unique();
+  if (!row || row.pilotId !== pilot._id) return missing();
+  if (row.cleanedAt !== undefined) return { cleanedAt: row.cleanedAt };
+  const handoff = await ctx.db.query("connectHandoffs").withIndex("by_stable_id", q => q.eq("id", row.handoffId)).unique();
+  const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", row.grantId)).unique();
+  if (!handoff || handoff.userId !== row.userId || handoff.grantId !== row.grantId || handoff.state === "completed" || connection) return missing();
+  const grant = await currentGrant(ctx, row.userId, row.grantId);
+  if (grant.clientId !== handoff.clientId || grant.resource !== handoff.resource || grant._creationTime !== handoff.grantCreatedAt) return missing();
+  await ctx.runMutation(components.mcp.grants.revoke, { userId: row.userId, grantId: row.grantId });
+  const cleanedAt = Date.now();
+  await ctx.db.patch(row._id, { cleanedAt });
+  await audit(ctx, pilot, "deployment_owner", "cleanUnboundGrant", row._id);
+  return { cleanedAt };
+} });
+export const sweep = internalMutation({ args: {}, handler: async ctx => {
+  const now = Date.now();
+  const requests = await ctx.db.query("ownerLinkRequests").withIndex("by_purge", q => q.lte("purgeAt", now)).take(100);
+  const intents = await ctx.db.query("ownerIntents").withIndex("by_expiry", q => q.lte("expiresAt", now)).take(100);
+  const limits = await ctx.db.query("ownerLinkingLimits").withIndex("by_reset", q => q.lte("resetAt", now)).take(100);
+  for (const row of requests) await ctx.db.delete(row._id);
+  for (const row of limits) await ctx.db.delete(row._id);
+  for (const row of intents) {
+    const attestation = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", row._id)).unique();
+    if (attestation) await ctx.db.delete(attestation._id);
+    await ctx.db.delete(row._id);
+  }
+  return { requests: requests.length, intents: intents.length };
+} });

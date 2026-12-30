@@ -145,7 +145,8 @@ export async function sessionUser(ctx: QueryCtx | MutationCtx) {
 export const createUser = internalMutation({ args: { method: v.object({ name: v.string(), profile: v.any() }) }, returns: v.id("users"), handler: ctx => ctx.db.insert("users", { enabled: true, createdAt: Date.now() }) });
 export const identity = query({ args: {}, handler: async ctx => ({ userId: (await sessionUser(ctx))._id }) });
 export const installLinkArgs = { id: v.string(), generation: v.number(), userId: v.id("users"), backendId: v.string(), projectId: v.string(), sourceCredentialId: v.string(), scopes: v.array(v.string()), activationExpiresAt: v.number(), expiresAt: v.number() };
-export async function installIdentityLink(ctx: MutationCtx, args: { id: string; generation: number; userId: Doc<"users">["_id"]; backendId: string; projectId: string; sourceCredentialId: string; scopes: string[]; activationExpiresAt: number; expiresAt: number }) {
+export async function installIdentityLink(ctx: MutationCtx, args: { id: string; generation: number; userId: Doc<"users">["_id"]; backendId: string; projectId: string; sourceCredentialId: string; scopes: string[]; activationExpiresAt: number; expiresAt: number }, mode?: "createOnly") {
+  const createOnly = mode === "createOnly";
   stableId(args.id);
   if (!Number.isSafeInteger(args.activationExpiresAt) || !Number.isSafeInteger(args.expiresAt) || !Number.isSafeInteger(args.generation) || args.generation < 1 || args.activationExpiresAt <= Date.now() || args.activationExpiresAt > args.expiresAt || args.expiresAt <= Date.now() || !args.scopes.length || args.scopes.length > OAUTH_SCOPES.length || new Set(args.scopes).size !== args.scopes.length || args.scopes.some(scope => !(OAUTH_SCOPES as readonly string[]).includes(scope))) fail("INVALID_INPUT", "Invalid identity link limits");
   const source = await ctx.db.query("credentials").withIndex("by_stable_id", q => q.eq("id", args.sourceCredentialId)).unique();
@@ -156,20 +157,23 @@ export async function installIdentityLink(ctx: MutationCtx, args: { id: string; 
   const tuple = { ...args, sourceDocumentId: source._id, memberId: source.memberId };
   const existing = await ctx.db.query("identityLinks").withIndex("by_stable_id", q => q.eq("id", args.id)).unique();
   if (existing) {
+    if (createOnly) fail("IDEMPOTENCY_CONFLICT", "Link identity already used");
     const { _id, _creationTime, active, revokedAt, ...stored } = existing;
     if (revokedAt !== undefined || canonical(stored) !== canonical(tuple)) fail("IDEMPOTENCY_CONFLICT", "Link identity already used");
     await currentLink(ctx, existing, false); return { linkId: _id, generation: existing.generation };
   }
   const newest = await ctx.db.query("identityLinks").withIndex("by_user_backend_generation", q => q.eq("userId", args.userId).eq("backendId", args.backendId)).order("desc").first();
   if (newest && newest.generation >= args.generation) fail("IDEMPOTENCY_CONFLICT", "Link generation must advance");
+  if (createOnly && args.generation !== (newest?.generation ?? 0) + 1) fail("IDEMPOTENCY_CONFLICT", "Link generation changed");
   // A replacement is a fresh immutable generation; old descendants stay dead.
   // Only unrevoked rows are enumerated: expiry alone is never a revocation.
-  const unrevoked = await ctx.db.query("identityLinks").withIndex("by_user_backend_revoked", q => q.eq("userId", args.userId).eq("backendId", args.backendId).eq("revokedAt", undefined)).take(101);
+  const unrevoked = await ctx.db.query("identityLinks").withIndex("by_user_backend_revoked", q => q.eq("userId", args.userId).eq("backendId", args.backendId).eq("revokedAt", undefined)).take(createOnly ? 1 : 101);
+  if (createOnly && unrevoked.length) fail("IDEMPOTENCY_CONFLICT", "An unrevoked link already exists for this account and backend");
   if (unrevoked.length > 100) fail("COVERAGE_INCOMPLETE", "Prior link revocation exceeds bounded replacement");
   for (const link of unrevoked) await ctx.db.patch(link._id, { revokedAt: Date.now() });
   const linkId = await ctx.db.insert("identityLinks", { ...tuple, active: false });
   await ctx.db.insert("memberships", { linkId, generation: args.generation, userId: args.userId, backendId: args.backendId, projectId: args.projectId, sourceCredentialId: source.id, memberId: source.memberId, expiresAt: args.expiresAt, active: false });
-  await auditTransition(ctx, args.projectId, "deployment_owner", "oauth.installLink", linkId);
+  if (!createOnly) await auditTransition(ctx, args.projectId, "deployment_owner", "oauth.installLink", linkId);
   return { linkId, generation: args.generation };
 }
 export const installLink = internalMutation({ args: installLinkArgs, handler: installIdentityLink });
@@ -239,15 +243,16 @@ export const revokeConnection = mutation({ args: { connectionId: v.id("mcpConnec
   }
   return { revoked: true };
 } });
-export const revokeLink = internalMutation({ args: { linkId: v.id("identityLinks"), generation: v.number() }, handler: async (ctx, args) => {
+export async function revokeExactLink(ctx: MutationCtx, args: { linkId: Doc<"identityLinks">["_id"]; generation: number }, auditOwner = true) {
   const link = await ctx.db.get(args.linkId);
   if (!link || link.generation !== args.generation) fail("NOT_FOUND", "Exact link unavailable");
   if (link.revokedAt === undefined) {
     await ctx.db.patch(link._id, { revokedAt: Date.now() });
-    await auditTransition(ctx, link.projectId, "deployment_owner", "oauth.revokeLink", link._id);
+    if (auditOwner) await auditTransition(ctx, link.projectId, "deployment_owner", "oauth.revokeLink", link._id);
   }
   return { revoked: true };
-} });
+}
+export const revokeLink = internalMutation({ args: { linkId: v.id("identityLinks"), generation: v.number() }, handler: (ctx, args) => revokeExactLink(ctx, args) });
 export const disableUser = internalMutation({ args: { userId: v.id("users") }, handler: async (ctx, args) => {
   const user = await ctx.db.get(args.userId); if (!user) fail("NOT_FOUND", "Identity unavailable");
   if (user.disabledAt === undefined) {

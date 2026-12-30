@@ -4,6 +4,7 @@ import { runDoctor } from "./doctor.js";
 import { CLIENT_VERSION, CoordError } from "./protocol.js";
 import { connectWorkspace } from "./client.js";
 import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
 import { runStdioMcp } from "./mcp.js";
 import { backendFailure, runCoordHook } from "./hooks.js";
 import { loadSession } from "./session.js";
@@ -94,7 +95,13 @@ export async function main(argv = process.argv.slice(2), io: { mcpStreams?: { st
   throw new CoordError("INVALID_INPUT", "Unknown command; run coord --help");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isExecutableEntry(path: string | undefined): boolean {
+  if (!path) return false;
+  try { return import.meta.url === pathToFileURL(realpathSync(path)).href; }
+  catch { return false; }
+}
+
+if (isExecutableEntry(process.argv[1])) {
   main().catch(error => {
     // Never print arbitrary backend, provider, subprocess or filesystem error content.
     const failure = backendFailure(error);

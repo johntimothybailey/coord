@@ -236,6 +236,7 @@ function linkGuidance(readiness: LinkReadiness, browseUrl: string) {
   const linkStatus = readiness.linkStatus;
   if (linkStatus === "active_link_ready") return `That user has an active project link ready to select.`;
   if (linkStatus === "pending_link_needs_activation") return `That user has a project link that is not active yet: choose Activate this project link in section 2 of the Connect page first.`;
+  if (process.env.COORD_OWNER_LINKING_UI === "1" && linkStatus === "no_selectable_link") return "This account has no selectable project link. If the project owner gave you a private request code, use Project access in the same browser tab. Enter the code only in Connect. The request grants no access.";
   if (linkStatus === "no_selectable_link_in_recent_history") return `No selectable project link appeared in the newest 100 recorded links for that user, and older links exist that this check did not read. Open ${browseUrl} and choose Show more project links in section 2 to read those older pages: an older active link may still be selectable there. If none is, install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account.`;
   // Only a read absence reaches the multi-account remedy, which is the one state where a
   // different username is genuinely a candidate explanation.
