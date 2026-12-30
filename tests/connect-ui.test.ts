@@ -91,9 +91,10 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
     const complete = index >= all.length - 1;
     return { rows: all[index] ?? [], complete, nextCursor: complete ? null : String(index + 1) };
   };
-  const credential = { id: "public-key-id", rawId: new Uint8Array([1, 2]).buffer, response: { clientDataJSON: new Uint8Array([3]).buffer, attestationObject: new Uint8Array([4]).buffer, authenticatorData: new Uint8Array([5]).buffer, signature: new Uint8Array([6]).buffer, userHandle: null, getTransports: () => ["internal"] } };
+  class FixtureCredential {}
+  const credential = Object.assign(new FixtureCredential(), { id: "public-key-id", rawId: new Uint8Array([1, 2]).buffer, response: { clientDataJSON: new Uint8Array([3]).buffer, attestationObject: new Uint8Array([4]).buffer, authenticatorData: new Uint8Array([5]).buffer, signature: new Uint8Array([6]).buffer, userHandle: null, getTransports: () => ["internal"] } });
   install("window", { isSecureContext: true, addEventListener() {}, removeEventListener() {} });
-  install("PublicKeyCredential", class {});
+  install("PublicKeyCredential", FixtureCredential);
   // Only an opted-in fixture exposes a Clipboard API, so the absent-clipboard path this
   // page must degrade through is the default here.
   const native = async (request: { signal?: AbortSignal }) => {
@@ -1119,9 +1120,10 @@ test("the pending handoff note names the exact next click for each link availabi
 test("pilot request and later exact activation work in the original handoff tab without granting consent", async () => {
   const handoffId = "b".repeat(64);
   let requested = false, issued = false, f: Awaited<ReturnType<typeof browser>>;
+  const initial: Row[] = [];
   f = await browser("?handoff=" + handoffId, {
     existing: true,
-    listing: { links: [[]] },
+    listing: { links: [initial, []] },
     pilot: (path, args) => {
       if (path === "ownerLinking:requestAccess") {
         assert.equal(args.code, "private-entry-code-fixture");
@@ -1131,7 +1133,7 @@ test("pilot request and later exact activation work in the original handoff tab 
       }
       assert.equal(path, "ownerLinking:dashboard");
       return { own: requested ? [{ state: issued ? "issued" : "pending", requestId: "request", reference: "reference-fixture",
-        link: issued ? f.link : null }] : [], ownIssued: [], owner: null };
+        link: issued ? { ...f.link, revoked: false } : null }] : [], ownIssued: [], owner: null };
     },
   });
   try {
@@ -1144,13 +1146,51 @@ test("pilot request and later exact activation work in the original handoff tab 
     assert.equal(f.get("complete").hidden, true);
     assert(![...f.storage.items.values()].some(value => value.includes("private-entry-code-fixture")));
     issued = true;
+    initial.push(activeRow("unrelated-active"), { ...activeRow("unrelated-pending"), active: false });
     f.click(control(panel, "Refresh project access")!);
     await until(() => f.visible("activate-link-action"));
     assert.equal(f.get("complete").hidden, true);
+    assert.match(f.get("activate-details").textContent, /"linkId": "link"/);
+    assert.doesNotMatch(f.get("activate-sub").textContent, /terminal/);
+    assert.equal(f.calls.filter(call => call.path === "connect:review").length, 0);
     f.click("activate-link-action");
     await until(() => f.visible("complete"));
     assert.equal(f.navigation.length, 0);
+    assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args.linkId), ["link"]);
     assert.equal(f.calls.filter(call => call.path === "connect:complete").length, 0);
+  } finally { f.restore(); }
+});
+
+test("a lost owner finish response offers scoped cancellation and allows fresh review after readback", async () => {
+  let status = "pending", attempts = 0;
+  const f = await browser("?handoff=" + "c".repeat(64), {
+    existing: true,
+    pilot: path => {
+      switch (path) {
+        case "ownerLinking:dashboard": return { own: [], ownIssued: [], owner: { pilotId: "pilot", canIssue: true, requests: [], links: [] } };
+        case "ownerLinking:prepare": return { status: "review", intentId: "intent-" + ++attempts, digest: "d".repeat(64), review: { action: "issueOwn" } };
+        case "ownerLinking:beginProof": return { challenge: "AQI", rpId: "connect-ui.convex.site", allowCredentials: [], userVerification: "required" };
+        case "ownerLinking:finish": throw new Error("Fixture lost response");
+        case "ownerLinking:receipt": return { status };
+        case "ownerLinking:cancel": status = "cancelled"; return { status };
+        default: throw new Error("Unexpected fixture request");
+      }
+    },
+  });
+  try {
+    await f.signIn("owner");
+    const body = f.get("owner-linking-body"), review = f.get("owner-linking-review");
+    f.click(control(body, "Connect my agent")!);
+    await until(() => !!control(review, "Confirm this exact change with a passkey"));
+    f.click(control(review, "Confirm this exact change with a passkey")!);
+    await until(() => !!control(body, "Check exact receipt"));
+    f.click(control(body, "Check exact receipt")!);
+    const previousCancel = control(body, "Cancel unfinished review");
+    await until(() => f.get("owner-linking-status").textContent.includes("still pending") && control(body, "Cancel unfinished review") !== previousCancel);
+    f.click(control(body, "Cancel unfinished review")!);
+    await until(() => f.get("owner-linking-status").textContent.includes("Review cancelled") && !control(body, "Cancel unfinished review"));
+    f.click(control(body, "Connect my agent")!);
+    await until(() => attempts === 2 && !!control(review, "Confirm this exact change with a passkey"));
   } finally { f.restore(); }
 });
 
@@ -1556,7 +1596,7 @@ test("a pending generation blocking an open handoff promotes step 2 above the fo
     assert.equal(cancelled.get("handoff").className, "focus-card calm");
     assert.equal(cancelled.visible("cancel-zone"), false);
     assert.equal(cancelled.visible("activate-link"), true, "a pending generation is still an action after a cancellation");
-    assert.equal(cancelled.get("activate-sub").textContent, "An owner installed this exact link for your account. Compare it with the receipt in your own protected terminal, then activate it.");
+    assert.equal(cancelled.get("activate-sub").textContent, "Your project owner issued this exact link for your account. Review the project and generation before activating it.");
     assert.equal(cancelled.calls.some(call => call.path === "connect:complete"), false);
   } finally { cancelled.restore(); }
 });

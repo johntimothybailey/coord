@@ -26,6 +26,7 @@ type DecisionArgs = {
 type Result = {
   status?: string; state?: string; intentId?: Id<"ownerIntents">; requestId?: Id<"ownerLinkRequests">;
   reference?: string; entryCode?: string; challenge?: string; digest?: string; linkId?: Id<"identityLinks">; generation?: number;
+  eligibility?: string;
 };
 const resultOf = async (promise: Promise<unknown>) => await promise as Result;
 const buffersEqual = (a: unknown, b: unknown) => a instanceof ArrayBuffer && b instanceof ArrayBuffer
@@ -35,6 +36,7 @@ class Fixture extends BackendFixture {
   currentUser: Id<"users"> | null = null;
   session = "session-1";
   failEffect = false;
+  hiddenGrant: string | undefined;
   override context(): MutationCtx {
     const ctx = super.context();
     ctx.auth = { getUserIdentity: async () => this.currentUser ? { subject: this.session } : null } as MutationCtx["auth"];
@@ -42,7 +44,7 @@ class Fixture extends BackendFixture {
       const address = getFunctionAddress(ref).reference ?? "";
       if (address.endsWith("public/getSession")) return this.currentUser ? { userId: this.currentUser } : null;
       if (address.endsWith("public/getUsername")) return "fixture-person";
-      if (address.endsWith("grants/list")) return this.table("fixtureGrants").filter(row => row.userId === args.userId);
+      if (address.endsWith("grants/list")) return this.table("fixtureGrants").filter(row => row.userId === args.userId && row._id !== this.hiddenGrant);
       throw new Error("Unexpected query " + address);
     }) as MutationCtx["runQuery"];
     const insert = ctx.db.insert.bind(ctx.db);
@@ -55,9 +57,9 @@ class Fixture extends BackendFixture {
       const address = getFunctionAddress(ref).reference ?? "";
       if (address.endsWith("grants/revoke")) {
         const grant = this.table("fixtureGrants").find(row => row._id === args.grantId && row.userId === args.userId);
-        if (!grant) throw new Error("Missing fixture grant");
+        if (!grant) return false;
         this.rows.delete(String(grant._id));
-        return null;
+        return true;
       }
       if (address.endsWith("authentication/startAuthentication")) {
         // Fixture supplies the component challenge storage/scheduling boundary.
@@ -164,27 +166,32 @@ test("first appointment requires trusted mapped control and a fresh, exact insta
   f.patch(attestation, { deployment: "sandbox" });
   const proof = await start(a);
   f.patch(attestation, { subject: "different-provider-principal" });
-  await assert.rejects(f.call(actions.finish, { intentId: a, response: proof }));
-  f.patch(attestation, { subject: "fixture-immutable-subject" });
+  assert.equal((await resultOf(f.call(actions.finish, { intentId: a, response: proof }))).status, "stale");
+  const changed = await setupIntent();
+  attest(changed);
+  const changedProof = await start(changed);
   f.patch(binding, { revision: 2 });
-  await assert.rejects(f.call(actions.finish, { intentId: a, response: proof }));
+  assert.equal((await resultOf(f.call(actions.finish, { intentId: changed, response: changedProof }))).status, "stale");
   f.patch(binding, { revision: 1 });
+  const winner = await setupIntent();
+  attest(winner);
+  const winningProof = await start(winner);
   const competing = await setupIntent();
   attest(competing);
   const secondProof = await start(competing);
   const race = await Promise.allSettled([
-    f.call(actions.finish, { intentId: a, response: proof }),
+    f.call(actions.finish, { intentId: winner, response: winningProof }),
     f.call(actions.finish, { intentId: competing, response: secondProof }),
   ]);
-  assert.equal(race.filter(value => value.status === "fulfilled").length, 1);
+  assert.deepEqual(race.map(value => value.status === "fulfilled" ? (value.value as Result).status : "error"), ["committed", "stale"]);
   assert.equal(f.table("ownerAppointments").length, 1);
   assert.equal(f.table("ownerAppointments")[0]!.userId, user);
   assert.equal(f.table("identityLinks").length, 0);
   assert.equal(f.table("mcpConnections").length, 0);
-  await assert.rejects(f.call(actions.finish, { intentId: a, response: proof }));
-  assert.equal((await resultOf(f.call(actions.receipt, { intentId: a }))).status, "committed");
+  await assert.rejects(f.call(actions.finish, { intentId: winner, response: winningProof }));
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: winner }))).status, "committed");
   await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: true });
-  assert.equal((await resultOf(f.call(actions.receipt, { intentId: a }))).status, "committed");
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: winner }))).status, "committed");
   f.patch(pilot, { setupEnabled: true });
   await assert.rejects(setupIntent());
 });
@@ -198,8 +205,50 @@ test("witness-required policy refuses solo setup and stale proof", async () => {
   f.patch(pilot, { policy: "solo_allowed" });
   const response = await start(a);
   f.patch(a, { proofExpiresAt: Date.now() - 1 });
-  await assert.rejects(f.call(actions.finish, { intentId: a, response }));
+  assert.equal((await resultOf(f.call(actions.finish, { intentId: a, response }))).status, "stale");
   assert.equal(f.table("ownerAppointments").length, 0);
+});
+
+test("closing and re-enabling setup retires prior attestations and proofs while a new review can appoint", async () => {
+  const { f, pilot, setupIntent, attest, start } = await setup();
+  const old = await setupIntent();
+  attest(old);
+  const response = await start(old);
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: false });
+  f.patch(pilot, { setupEnabled: true });
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: old }))).status, "stale");
+  assert.equal((await resultOf(f.call(actions.finish, { intentId: old, response }))).status, "stale");
+  assert.equal(f.table("ownerSetupAttestations").length, 0);
+  assert.equal(f.table("ownerAppointments").length, 0);
+  const fresh = await setupIntent();
+  attest(fresh);
+  assert.equal((await resultOf(f.call(actions.finish, { intentId: fresh, response: await start(fresh) }))).status, "committed");
+});
+
+test("scoped receipts distinguish pending, abandoned and historical success from current link eligibility", async () => {
+  const { f, user, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const abandoned = await reviewAction({ action: "issueOwn" });
+  f.currentUser = teammate;
+  assert.deepEqual(await f.call(actions.cancel, abandoned), { status: "unavailable" });
+  f.currentUser = user;
+  assert.equal((await resultOf(f.call(actions.receipt, abandoned))).status, "pending");
+  assert.equal((await resultOf(f.call(actions.cancel, abandoned))).status, "cancelled");
+  assert.equal((await resultOf(f.call(actions.finish, abandoned))).status, "cancelled");
+  const decided = await reviewAction({ action: "issueOwn" });
+  const issued = await resultOf(f.call(actions.finish, decided));
+  const read = () => resultOf(f.call(actions.receipt, { intentId: decided.intentId }));
+  assert.equal((await read()).eligibility, "awaiting_activation");
+  assert.equal((await resultOf(f.call(actions.cancel, decided))).status, "committed");
+  await f.call(activateLink, { linkId: issued.linkId!, generation: issued.generation! });
+  assert.equal((await read()).eligibility, "active");
+  const source = f.find("credentials", "agent")._id;
+  f.patch(source, { revokedAt: Date.now() });
+  assert.equal((await read()).eligibility, "unavailable");
+  f.patch(issued.linkId!, { expiresAt: Date.now() - 1 });
+  assert.equal((await read()).eligibility, "expired");
+  assert.equal((await read()).status, "committed");
+  assert.equal(f.table("ownerEffects").filter(row => row.action === "issueOwn").length, 1);
 });
 
 test("separate own issue, explicit activation, and exact revoke after source loss and pilot closure", async () => {
@@ -265,7 +314,7 @@ test("teammate request matching is zero-authority, stays scoped, and refuses rep
   const old = await resultOf(f.call(installLink, { id: "old", generation: 1, userId: teammate, backendId: "backend", projectId: "project",
     sourceCredentialId: "agent", activationExpiresAt: Date.now() + 10_000, expiresAt: Date.now() + 20_000, scopes: ["coord:read"] }));
   f.patch(old.linkId!, { expiresAt: Date.now() - 1, projectId: "another-project" });
-  await assert.rejects(f.call(actions.finish, decision), /unrevoked link/);
+  assert.equal((await resultOf(f.call(actions.finish, decision))).status, "stale");
   assert.equal(f.rows.get(old.linkId!)?.revokedAt, undefined);
   assert.equal(f.table("ownerLinkRequests")[0]!.state, "pending");
   f.currentUser = teammate;
@@ -281,10 +330,12 @@ test("component refuses nonmatching challenge, session, missing UV and revoked k
   await appoint();
   const a = await reviewAction({ action: "issueOwn" });
   const b = await reviewAction({ action: "issueOwn" });
-  await assert.rejects(f.call(actions.finish, { ...a, response: b.response }));
   f.session = "different-session";
   await assert.rejects(f.call(actions.finish, a));
   f.session = "session-1";
+  const mismatched = await reviewAction({ action: "issueOwn" });
+  assert.equal((await resultOf(f.call(actions.finish, { ...mismatched, response: b.response }))).status, "refused");
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: mismatched.intentId }))).status, "refused");
   const challenge = String(f.rows.get(b.intentId)?.challenge);
   assert.equal((await resultOf(f.call(actions.finish, { ...b, response: key.respond(challenge, { flags: 1 }) }))).status, "refused");
   f.failEffect = true;
@@ -315,6 +366,8 @@ test("successful teammate proof issues one inactive link while exact unbound-gra
     grantCreatedAt: createdAt, expiresAt: createdAt + 600_000, absoluteExpiresAt: createdAt + 86_400_000, state: "pending" });
   f.currentUser = teammate;
   const request = await resultOf(f.call(actions.requestAccess, { code, submissionId: "from_original", handoffId }));
+  const second = { code, submissionId: "coalesced", handoffId };
+  assert.deepEqual(await f.call(actions.requestAccess, second), request);
   f.currentUser = user;
   const reviewed = await reviewAction({ action: "issueTeammate", requestId: request.requestId!, reference: request.reference! });
   const effect = await resultOf(f.call(actions.finish, reviewed));
@@ -324,8 +377,18 @@ test("successful teammate proof issues one inactive link while exact unbound-gra
   assert.equal(f.table("mcpConnections").length, 0);
   await assert.rejects(f.call(activateLink, { linkId: effect.linkId!, generation: effect.generation! }));
   f.patch(handoffRow, { state: "cancelled" });
+  const rotated = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+  f.currentUser = teammate;
+  const replay = await resultOf(f.call(actions.requestAccess, second));
+  assert.equal(replay.state, "issued");
+  assert.equal(replay.reference, undefined);
+  assert.deepEqual(await f.call(actions.requestAccess, { ...second, code: rotated }), { status: "unavailable" });
+  assert.deepEqual(await f.call(actions.requestAccess, { ...second, handoffId: undefined }), { status: "unavailable" });
+  assert(!JSON.stringify(f.table("ownerRequestSubmissions")).includes(code));
   await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: "0".repeat(64) }));
+  f.hiddenGrant = grantId;
   const cleaned = await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId });
+  assert.equal((cleaned as { evidence?: string }).evidence, "component_revoked");
   assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId }), cleaned);
   assert.equal(f.rows.has(grantId), false);
   assert.equal(f.rows.has(controlId), true);
@@ -333,4 +396,47 @@ test("successful teammate proof issues one inactive link while exact unbound-gra
   await f.call(activateLink, { linkId: effect.linkId!, generation: effect.generation! });
   assert.equal(f.table("identityLinks")[0]!.active, true);
   assert.equal(f.table("mcpConnections").length, 0);
+  f.currentUser = user;
+  await f.call(actions.finish, await reviewAction({ action: "revoke", linkId: effect.linkId, generation: effect.generation }));
+  const freshAt = Date.now();
+  const freshId = f.fake("fixtureGrants", { ...grant, _creationTime: freshAt });
+  const fresh = "e".repeat(64);
+  f.seed("connectHandoffs", { id: fresh, grantId: freshId, userId: teammate, clientId: grant.clientId, resource: grant.resource,
+    grantCreatedAt: freshAt, expiresAt: freshAt + 600_000, absoluteExpiresAt: freshAt + 86_400_000, state: "pending" });
+  const freshLink = { handoffId: fresh, linkId: effect.linkId!, generation: effect.generation! };
+  await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: fresh }));
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, freshLink));
+  f.currentUser = teammate;
+  f.patch(pilot, { emergencyReady: false });
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, freshLink));
+  f.patch(pilot, { emergencyReady: true });
+  await f.call(actions.recordFreshCleanupHandoff, freshLink);
+  f.rows.delete(freshId);
+  assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: fresh }), { status: "unconfirmed" });
+  assert.equal(f.table("ownerPilotHandoffs").find(row => row.handoffId === fresh)?.cutoffEvidence, undefined);
+  assert.equal(f.rows.has(controlId), true);
+  assert.equal(f.table("audit").filter(row => row.operation === "ownerLinking.cleanUnboundGrant").length, 1);
+});
+
+test("request aliases still replay expiry and withdrawal after intake closes, then purge with request metadata", async () => {
+  const { f, pilot, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const code = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+  f.currentUser = teammate;
+  const first = await resultOf(f.call(actions.requestAccess, { code, submissionId: "first" }));
+  await f.call(actions.requestAccess, { code, submissionId: "alias" });
+  const expired = await resultOf(f.call(actions.requestAccess, { code, submissionId: "expired_alias" }));
+  assert.equal(expired.requestId, first.requestId);
+  f.patch(first.requestId!, { expiresAt: Date.now() - 1 });
+  const fresh = await resultOf(f.call(actions.requestAccess, { code, submissionId: "fresh" }));
+  await f.call(actions.withdraw, { requestId: fresh.requestId! });
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: false });
+  assert.equal((await resultOf(f.call(actions.requestAccess, { code, submissionId: "alias" }))).state, "expired");
+  assert.equal((await resultOf(f.call(actions.requestAccess, { code, submissionId: "fresh" }))).state, "withdrawn");
+  for (const row of [...f.table("ownerLinkRequests"), ...f.table("ownerRequestSubmissions")]) f.patch(String(row._id), { purgeAt: Date.now() - 1 });
+  await f.call(actions.sweep, {});
+  assert.equal(f.table("ownerRequestSubmissions").length, 0);
+  assert.equal(f.table("ownerLinkRequests").length, 0);
+  assert(f.table("audit").some(row => row.operation === "ownerLinking.withdraw"));
+  assert.deepEqual(await f.call(actions.requestAccess, { code, submissionId: "alias" }), { status: "unavailable" });
 });

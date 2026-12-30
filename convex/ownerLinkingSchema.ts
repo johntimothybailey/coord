@@ -8,6 +8,7 @@ export const ownerLinkingTables = {
     deployment: v.string(), backendId: v.string(), projectId: v.string(), sourceCredentialId: v.string(),
     policy: v.union(v.literal("solo_allowed"), v.literal("witness_required")), policyRevision: v.number(),
     setupEnabled: v.boolean(), intakeEnabled: v.boolean(), issueEnabled: v.boolean(), emergencyReady: v.boolean(),
+    setupEpoch: v.optional(v.number()),
     entryHash: v.optional(v.string()), entryExpiresAt: v.optional(v.number()),
   }).index("by_target", ["deployment", "backendId", "projectId"]).index("by_entry", ["entryHash"]),
   ownerAppointments: defineTable({
@@ -37,11 +38,17 @@ export const ownerLinkingTables = {
     state: v.union(v.literal("pending"), v.literal("withdrawn"), v.literal("denied"), v.literal("issued")),
     revision: v.number(), expiresAt: v.number(), purgeAt: v.number(), linkId: v.optional(v.id("identityLinks")),
   }).index("by_submission", ["userId", "submissionId"]).index("by_user", ["userId"]).index("by_pending_user", ["pilotId", "userId", "state", "expiresAt"]).index("by_queue", ["pilotId", "state", "expiresAt"]).index("by_purge", ["purgeAt"]),
+  ownerRequestSubmissions: defineTable({
+    userId: v.id("users"), submissionId: v.string(), payloadHash: v.string(),
+    requestId: v.id("ownerLinkRequests"), purgeAt: v.number(),
+  }).index("by_submission", ["userId", "submissionId"]).index("by_purge", ["purgeAt"]),
   ownerIntents: defineTable({
     pilotId: v.id("ownerPilots"), userId: v.id("users"), session: v.string(), action: ownerAction,
     requestId: v.optional(v.id("ownerLinkRequests")), linkId: v.optional(v.id("identityLinks")), generation: v.optional(v.number()),
     referenceHash: v.optional(v.string()), termsAt: v.number(), reviewDigest: v.optional(v.string()),
     challenge: v.optional(v.string()), proofExpiresAt: v.optional(v.number()), expiresAt: v.number(),
+    setupEpoch: v.optional(v.number()),
+    terminal: v.optional(v.union(v.literal("stale"), v.literal("refused"), v.literal("cancelled"))),
   }).index("by_expiry", ["expiresAt"]),
   ownerEffects: defineTable({
     intentId: v.id("ownerIntents"), pilotId: v.id("ownerPilots"), actorId: v.id("users"), action: ownerAction,
@@ -54,7 +61,7 @@ export const ownerLinkingTables = {
   }).index("by_link", ["linkId"]).index("by_pilot", ["pilotId"]),
   ownerPilotHandoffs: defineTable({
     pilotId: v.id("ownerPilots"), handoffId: v.string(), userId: v.id("users"), grantId: v.string(),
-    cleanedAt: v.optional(v.number()),
+    cleanedAt: v.optional(v.number()), cutoffEvidence: v.optional(v.literal("component_revoked")),
   }).index("by_handoff", ["handoffId"]),
   ownerLinkingLimits: defineTable({ key: v.string(), resetAt: v.number(), attempts: v.number() })
     .index("by_key", ["key"]).index("by_reset", ["resetAt"]),

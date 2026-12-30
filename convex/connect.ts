@@ -236,7 +236,11 @@ function linkGuidance(readiness: LinkReadiness, browseUrl: string) {
   const linkStatus = readiness.linkStatus;
   if (linkStatus === "active_link_ready") return `That user has an active project link ready to select.`;
   if (linkStatus === "pending_link_needs_activation") return `That user has a project link that is not active yet: choose Activate this project link in section 2 of the Connect page first.`;
-  if (process.env.COORD_OWNER_LINKING_UI === "1" && linkStatus === "no_selectable_link") return "This account has no selectable project link. If the project owner gave you a private request code, use Project access in the same browser tab. Enter the code only in Connect. The request grants no access.";
+  if (process.env.COORD_OWNER_LINKING_UI === "1" && (linkStatus === "no_selectable_link" || linkStatus === "no_selectable_link_in_recent_history")) {
+    const readiness = linkStatus === "no_selectable_link" ? "This account has no selectable project link." :
+      "No selectable project link appeared in the newest 100 records. Use Show more project links to check older records.";
+    return `${readiness} If the project owner gave you a private request code, use Project access in the same browser tab. Enter the code only in Connect. The request grants no access.`;
+  }
   if (linkStatus === "no_selectable_link_in_recent_history") return `No selectable project link appeared in the newest 100 recorded links for that user, and older links exist that this check did not read. Open ${browseUrl} and choose Show more project links in section 2 to read those older pages: an older active link may still be selectable there. If none is, install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account.`;
   // Only a read absence reaches the multi-account remedy, which is the one state where a
   // different username is genuinely a candidate explanation.
@@ -253,7 +257,14 @@ function hostNext(step: HostStep, userId: Doc<"users">["_id"], readiness: LinkRe
   // attempt from this same chat. The fresh-host-login instruction is kept for the endings a
   // new attempt genuinely cannot follow, so it never sends someone to relogin needlessly.
   const again = `Ask ${CONNECT_START_PROMPT} here again to start a new attempt on this same host login and receive a new browser link. Nothing else was disconnected.`;
-  if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
+  if (step.state === "pending") {
+    const open = `Open ${step.url} in a browser and sign in as that exact user.`;
+    if (readiness.linkStatus !== "active_link_ready" && readiness.linkStatus !== "pending_link_needs_activation") {
+      return `${account} ${open} ${link} Project consent becomes available only when a current project link is active.`;
+    }
+    const when = readiness.linkStatus === "pending_link_needs_activation" ? "After activating the intended link, " : "Then ";
+    return `${account} ${link} ${open} ${when}in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
+  }
   if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
   // The same per-grant caution coord_finish_connect gives: naming a reconnect beside a
   // restart here sent the human down the one path that discards the binding they just made.

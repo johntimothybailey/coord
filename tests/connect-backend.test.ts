@@ -709,6 +709,26 @@ test("an existing wider connection is not relabelled, and its refusal and cleanu
 // readiness and one unambiguous next step. None of it grants or implies authority.
 type HostResult = { state: string; userId: string; linkStatus: string; next: string; url?: string };
 
+test("a pending host handoff without a selectable link never advertises a section 4 action", async () => {
+  const { f, link } = await setup();
+  f.rows.delete(link.linkId);
+  const previous = process.env.COORD_OWNER_LINKING_UI;
+  try {
+    process.env.COORD_OWNER_LINKING_UI = "1";
+    const pilot = await f.call(connect.finish, { bearer: "actual-access" }) as HostResult;
+    assert.equal(pilot.state, "pending");
+    assert.match(pilot.next, /private request code.*Project access/);
+    assert.doesNotMatch(pilot.next, /section 4|choose Authorize|run a fresh host login/);
+    delete process.env.COORD_OWNER_LINKING_UI;
+    const legacy = await f.call(connect.hostStatus, { bearer: "actual-access" }) as HostResult;
+    assert.match(legacy.next, /owner link plan/);
+    assert.doesNotMatch(legacy.next, /section 4|choose Authorize/);
+  } finally {
+    if (previous === undefined) delete process.env.COORD_OWNER_LINKING_UI;
+    else process.env.COORD_OWNER_LINKING_UI = previous;
+  }
+});
+
 test("every host Connect result names the exact application user, link readiness and one next step", async () => {
   const { f, userId, link } = await setup();
   const hostStatus = () => f.call(connect.hostStatus, { bearer: "actual-access" }) as Promise<HostResult>;

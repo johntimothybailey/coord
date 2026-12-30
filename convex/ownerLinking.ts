@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { components } from "./_generated/api.js";
 import { bounded, canonical, digest, fail, stableId } from "./auth.js";
 import { currentGrant, currentLink, installIdentityLink, isOAuth, revokeExactLink, sessionUser } from "./oauthAuthority.js";
@@ -73,7 +73,7 @@ async function exactHandoff(ctx: Ctx, handoffId: string, userId: UserId) {
 async function recordPilotHandoff(ctx: MutationCtx, pilot: Pilot, handoff: Doc<"connectHandoffs">) {
   const row = await ctx.db.query("ownerPilotHandoffs").withIndex("by_handoff", q => q.eq("handoffId", handoff.id)).unique();
   if (row) {
-    if (row.pilotId !== pilot._id || row.userId !== handoff.userId || row.grantId !== handoff.grantId || row.cleanedAt !== undefined) return missing();
+    if (row.pilotId !== pilot._id || row.userId !== handoff.userId || row.grantId !== handoff.grantId || row.cutoffEvidence !== undefined) return missing();
     return;
   }
   await ctx.db.insert("ownerPilotHandoffs", { pilotId: pilot._id, handoffId: handoff.id, userId: handoff.userId, grantId: handoff.grantId });
@@ -104,17 +104,26 @@ export const requestAccess = mutation({
   handler: async (ctx, args) => {
     const userId = (await sessionUser(ctx))._id;
     const unavailable = { status: "unavailable" as const };
-    // Returning refusal commits throttling. A caller cannot reset it by provoking a throw.
-    if (!(await throttle(ctx, `owner-request:${userId}`, 15)) || !/^[A-Za-z0-9_-]{22,64}$/.test(args.code)) return unavailable;
     stableId(args.submissionId);
+    if (!/^[A-Za-z0-9_-]{22,64}$/.test(args.code) || (args.handoffId !== undefined && !/^[a-f0-9]{64}$/.test(args.handoffId))) return unavailable;
+    const entryHash = await digest(args.code);
+    const payloadHash = await digest(canonical({ version: 1, entryHash, handoffId: args.handoffId ?? null }));
+    const accepted = await ctx.db.query("ownerRequestSubmissions").withIndex("by_submission", q => q.eq("userId", userId).eq("submissionId", args.submissionId)).unique();
+    if (accepted) {
+      if (accepted.payloadHash !== payloadHash || !live(accepted.purgeAt)) return unavailable;
+      const request = await ctx.db.get(accepted.requestId);
+      return request?.userId === userId && live(request.purgeAt) ? { status: "recorded" as const, ...requestView(request) } : unavailable;
+    }
+    // Older inactive-candidate rows cannot prove what payload was accepted.
+    const legacy = await ctx.db.query("ownerLinkRequests").withIndex("by_submission", q => q.eq("userId", userId).eq("submissionId", args.submissionId)).unique();
+    if (legacy) return unavailable;
+    // Returning refusal commits throttling. A caller cannot reset it by provoking a throw.
+    if (!(await throttle(ctx, `owner-request:${userId}`, 15))) return unavailable;
     const handoff = args.handoffId ? await exactHandoff(ctx, args.handoffId, userId) : null;
     if (args.handoffId && !handoff) return unavailable;
-    const entryHash = await digest(args.code);
     const pilot = await ctx.db.query("ownerPilots").withIndex("by_entry", q => q.eq("entryHash", entryHash)).unique();
     if (!pilot) return unavailable;
     if (!(await throttle(ctx, `owner-entry:${pilot._id}`, 100))) return unavailable;
-    const previous = await ctx.db.query("ownerLinkRequests").withIndex("by_submission", q => q.eq("userId", userId).eq("submissionId", args.submissionId)).unique();
-    if (previous) return previous.pilotId === pilot._id ? { status: "recorded" as const, ...requestView(previous) } : unavailable;
     if (!pilot.intakeEnabled || !pilot.emergencyReady || !live(pilot.entryExpiresAt)) return unavailable;
     const appointed = await appointment(ctx, pilot);
     if (!appointed || appointed.pilotId !== pilot._id || appointed.suspendedAt !== undefined || appointed.userId === userId) return unavailable;
@@ -122,6 +131,7 @@ export const requestAccess = mutation({
     const pending = await queued.unique();
     if (pending) {
       if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+      await ctx.db.insert("ownerRequestSubmissions", { userId, submissionId: args.submissionId, payloadHash, requestId: pending._id, purgeAt: pending.purgeAt });
       return { status: "recorded" as const, ...requestView(pending) };
     }
     const queue = await ctx.db.query("ownerLinkRequests").withIndex("by_queue", q => q.eq("pilotId", pilot._id).eq("state", "pending").gt("expiresAt", Date.now())).take(maxQueue);
@@ -130,6 +140,7 @@ export const requestAccess = mutation({
     const row = { pilotId: pilot._id, userId, submissionId: args.submissionId, reference: randomChallenge().slice(0, 16),
       state: "pending" as const, revision: 1, expiresAt: now + day, purgeAt: now + 7 * day };
     const id = await ctx.db.insert("ownerLinkRequests", row);
+    await ctx.db.insert("ownerRequestSubmissions", { userId, submissionId: args.submissionId, payloadHash, requestId: id, purgeAt: row.purgeAt });
     if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
     await audit(ctx, pilot, userId, "request", id);
     return { status: "recorded" as const, requestId: id, state: row.state, expiresAt: row.expiresAt, reference: row.reference };
@@ -138,7 +149,7 @@ export const requestAccess = mutation({
 export const withdraw = mutation({ args: { requestId: v.id("ownerLinkRequests") }, handler: async (ctx, args) => {
   const user = await sessionUser(ctx);
   const row = await ctx.db.get(args.requestId);
-  if (!row || row.userId !== user._id) return missing();
+  if (!row || row.userId !== user._id || !live(row.purgeAt)) return missing();
   if (stateOf(row) !== "pending") return requestView(row);
   const pilot = await pilotById(ctx, row.pilotId);
   await ctx.db.patch(row._id, { state: "withdrawn", revision: row.revision + 1 });
@@ -148,7 +159,7 @@ export const withdraw = mutation({ args: { requestId: v.id("ownerLinkRequests") 
 export const requestStatus = query({ args: { requestId: v.id("ownerLinkRequests") }, handler: async (ctx, args) => {
   const user = await sessionUser(ctx);
   const row = await ctx.db.get(args.requestId);
-  if (!row || row.userId !== user._id) return missing();
+  if (!row || row.userId !== user._id || !live(row.purgeAt)) return missing();
   return { ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, user._id) : null };
 } });
 export const dashboard = query({ args: {}, handler: async ctx => {
@@ -161,7 +172,7 @@ export const dashboard = query({ args: {}, handler: async ctx => {
   const issued = pilot ? await ctx.db.query("ownerIssuedLinks").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").take(maxQueue) : [];
   const effects = pilot ? await ctx.db.query("ownerEffects").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").take(10) : [];
   return {
-    own: await Promise.all(own.map(async row => ({ ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, userId) : null }))),
+    own: await Promise.all(own.filter(row => live(row.purgeAt)).map(async row => ({ ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, userId) : null }))),
     ownIssued: await Promise.all(issued.map(row => ownLinkView(ctx, row.linkId, userId))),
     owner: pilot ? { pilotId: pilot._id, projectId: pilot.projectId, canIssue: pilot.issueEnabled && pilot.emergencyReady,
       canOpenEntry: pilot.intakeEnabled && pilot.emergencyReady,
@@ -182,7 +193,7 @@ export const dashboard = query({ args: {}, handler: async ctx => {
 async function mappedControl(ctx: Ctx, pilot: Pilot, intent: Intent) {
   // This build has no qualified entry point to create a provider attestation,
   // mapping or witness. Reading existing trusted records is not provider auth.
-  if (!pilot.setupEnabled || !pilot.emergencyReady || (pilot.policy !== "solo_allowed" && pilot.policy !== "witness_required") ||
+  if ((intent.setupEpoch ?? 0) !== (pilot.setupEpoch ?? 0) || !pilot.setupEnabled || !pilot.emergencyReady || (pilot.policy !== "solo_allowed" && pilot.policy !== "witness_required") ||
       !Number.isSafeInteger(pilot.policyRevision) || pilot.policyRevision < 1 || await appointment(ctx, pilot)) return missing();
   const record = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", intent._id)).unique();
   if (!record || record.pilotId !== pilot._id || record.deployment !== pilot.deployment || record.backendId !== pilot.backendId ||
@@ -226,7 +237,7 @@ async function exactIssued(ctx: Ctx, pilot: Pilot, linkId: Doc<"identityLinks">[
 }
 async function plan(ctx: Ctx, intent: Intent) {
   const pilot = await pilotById(ctx, intent.pilotId);
-  if (!live(intent.expiresAt)) return stale();
+  if (intent.terminal || !live(intent.expiresAt)) return stale();
   const base = { version: 1, action: intent.action, id: intent._id, actor: intent.userId, session: intent.session,
     deployment: pilot.deployment, backendId: pilot.backendId, projectId: pilot.projectId, expiry: intent.expiresAt };
   if (intent.action === "appoint") {
@@ -319,6 +330,7 @@ export const prepare = mutation({
     }
     const now = Date.now();
     const intentId = await ctx.db.insert("ownerIntents", { ...who, pilotId: pilot._id, action: args.action, termsAt: now, expiresAt: now + intentWindow,
+      ...(args.action === "appoint" ? { setupEpoch: pilot.setupEpoch ?? 0 } : {}),
       ...(args.requestId ? { requestId: args.requestId } : {}), ...(args.linkId ? { linkId: args.linkId, generation: args.generation! } : {}),
       ...(referenceHash ? { referenceHash } : {}) });
     if (args.action === "appoint") return { status: "control_required" as const, intentId, account: who.userId, deployment: pilot.deployment, projectId: pilot.projectId };
@@ -351,29 +363,48 @@ export const beginProof = mutation({ args: { ...selector, digest: v.string() }, 
 } });
 const assertion = v.object({ id: v.string(), rawId: v.string(), type: v.literal("public-key"), clientExtensionResults: v.object({}),
   response: v.object({ clientDataJSON: v.string(), authenticatorData: v.string(), signature: v.string(), userHandle: v.optional(v.string()) }) });
+async function settleIntent(ctx: MutationCtx, intent: Intent, terminal: NonNullable<Intent["terminal"]>) {
+  if (intent.action === "appoint") {
+    const attestation = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", intent._id)).unique();
+    if (attestation) await ctx.db.delete(attestation._id);
+  }
+  await ctx.db.patch(intent._id, { terminal, challenge: undefined, reviewDigest: undefined, proofExpiresAt: undefined,
+    referenceHash: undefined, expiresAt: Date.now() + day });
+  return { status: terminal };
+}
 export const finish = mutation({ args: { ...selector, response: assertion }, handler: async (ctx, args) => {
   const intent = await ownIntent(ctx, args.intentId);
-  if (!intent.challenge || !intent.reviewDigest || !live(intent.proofExpiresAt)) return stale();
-  const reviewed = await plan(ctx, intent);
-  if (await digest(canonical(reviewed.tuple)) !== intent.reviewDigest) return stale();
+  if (intent.terminal) return { status: intent.terminal };
+  if (!intent.challenge || !intent.reviewDigest || !live(intent.proofExpiresAt)) return settleIntent(ctx, intent, "stale");
+  let reviewed: Awaited<ReturnType<typeof plan>>;
+  try {
+    reviewed = await plan(ctx, intent);
+  } catch (error) {
+    // Expected validation failures carry structured codes. Infrastructure errors
+    // escape so the caller reads back or cancels without inventing a terminal effect.
+    if (error instanceof ConvexError && typeof error.data === "object" && error.data &&
+      ("code" in error.data) && ["FORBIDDEN", "UNAUTHORIZED", "IDEMPOTENCY_CONFLICT"].includes(String(error.data.code))) {
+      return settleIntent(ctx, intent, "stale");
+    }
+    throw error;
+  }
+  if (await digest(canonical(reviewed.tuple)) !== intent.reviewDigest) return settleIntent(ctx, intent, "stale");
   const rp = origin();
   const { response } = args;
-  for (const [name, value] of Object.entries({ ...response.response, id: response.id, rawId: response.rawId })) bounded(value, 8192, name);
   try {
+    for (const [name, value] of Object.entries({ ...response.response, id: response.id, rawId: response.rawId })) bounded(value, 8192, name);
     const bytes = decode64(response.response.clientDataJSON, 8192);
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     if (data?.challenge !== intent.challenge || data.origin !== rp.origin || data.type !== "webauthn.get" ||
-        (data.crossOrigin !== undefined && data.crossOrigin !== false) || data.topOrigin !== undefined || response.id !== response.rawId) return missing();
-  } catch { return missing(); }
+        (data.crossOrigin !== undefined && data.crossOrigin !== false) || data.topOrigin !== undefined || response.id !== response.rawId) return settleIntent(ctx, intent, "refused");
+  } catch { return settleIntent(ctx, intent, "refused"); }
   const purpose = intent.action === "appoint" ? "coord-first-owner-v1" : proofPurpose;
   const proof = await ctx.runMutation(components.authPasskey.authentication.finishAuthentication, {
     purpose, expectedOrigin: rp.origin, expectedRpId: rp.hostname, response,
   });
   if (!proof.success || proof.userId !== intent.userId) {
     // Commit the consumed challenge on an ordinary proof refusal; ask for fresh review.
-    await ctx.db.delete(intent._id);
-    if ("qualification" in reviewed && reviewed.qualification) await ctx.db.delete(reviewed.qualification.record._id);
-    return { status: "refused" as const };
+    return settleIntent(ctx, intent, "refused");
   }
   const result: { linkId?: Doc<"identityLinks">["_id"]; generation?: number; appointmentId?: Doc<"ownerAppointments">["_id"] } = {};
   let entryCode: string | undefined;
@@ -417,23 +448,36 @@ export const receipt = query({ args: selector, handler: async (ctx, args) => {
   const record = await ctx.db.query("ownerEffects").withIndex("by_intent", q => q.eq("intentId", args.intentId)).unique();
   if (!record) {
     const intent = await ctx.db.get(args.intentId);
-    return { status: intent?.userId === who.userId && live(intent.expiresAt) ? "pending" as const : "unavailable" as const };
+    if (intent?.userId !== who.userId) return { status: "unavailable" as const };
+    if (intent.terminal) return { status: intent.terminal };
+    if (!live(intent.expiresAt) || (intent.proofExpiresAt !== undefined && !live(intent.proofExpiresAt))) return { status: "stale" as const };
+    if (intent.action === "appoint") {
+      const pilot = await pilotById(ctx, intent.pilotId);
+      if ((pilot.setupEpoch ?? 0) !== (intent.setupEpoch ?? 0)) return { status: "stale" as const };
+    }
+    return { status: "pending" as const };
   }
   if (record.actorId !== who.userId) return missing();
   const pilot = await pilotById(ctx, record.pilotId);
   const appointed = await appointment(ctx, pilot);
-  if (appointed?.userId !== who.userId || (record.action !== "appoint" && appointed.suspendedAt !== undefined)) return missing();
+  if (appointed?.userId !== who.userId || appointed.pilotId !== pilot._id) return missing();
   const link = record.linkId ? await ctx.db.get(record.linkId) : null;
+  const current = link && link.generation === record.generation ? await ownLinkView(ctx, link._id, link.userId) : null;
+  const eligibility = current?.selectable ? (current.active ? "active" : "awaiting_activation") :
+    current ? (current.revoked ? "revoked" : !live(current.expiresAt) ? "expired" : "unavailable") : null;
   return { status: "committed" as const, action: record.action, at: record.at, projectId: pilot.projectId, linkId: record.linkId ?? null,
-    generation: record.generation ?? null, revoked: link?.revokedAt !== undefined, active: link?.active ?? false,
+    generation: record.generation ?? null, eligibility,
     expiresAt: link?.expiresAt ?? null, suspended: appointed.suspendedAt !== undefined };
 } });
 export const cancel = mutation({ args: selector, handler: async (ctx, args) => {
-  const intent = await ownIntent(ctx, args.intentId);
-  const attestation = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", intent._id)).unique();
-  if (attestation) await ctx.db.delete(attestation._id);
-  await ctx.db.delete(intent._id);
-  return { status: "cancelled" as const };
+  const who = await browser(ctx);
+  const intent = await ctx.db.get(args.intentId);
+  if (intent?.userId !== who.userId) {
+    const effect = await ctx.db.query("ownerEffects").withIndex("by_intent", q => q.eq("intentId", args.intentId)).unique();
+    return { status: effect?.actorId === who.userId ? "committed" as const : "unavailable" as const };
+  }
+  if (intent.terminal) return { status: intent.terminal };
+  return settleIntent(ctx, intent, "cancelled");
 } });
 
 // Server-only containment. It never creates authority or clears the appointment marker.
@@ -441,37 +485,62 @@ export const cancel = mutation({ args: selector, handler: async (ctx, args) => {
 export const closePilot = internalMutation({ args: { pilotId: v.id("ownerPilots"), closeOwnership: v.boolean() }, handler: async (ctx, args) => {
   const pilot = await pilotById(ctx, args.pilotId);
   const row = await appointment(ctx, pilot);
-  await ctx.db.patch(pilot._id, { setupEnabled: false, intakeEnabled: false, issueEnabled: false, entryHash: undefined, entryExpiresAt: undefined });
+  const setupEpoch = (pilot.setupEpoch ?? 0) + 1;
+  if (!Number.isSafeInteger(setupEpoch)) return missing();
+  await ctx.db.patch(pilot._id, { setupEnabled: false, setupEpoch, intakeEnabled: false, issueEnabled: false, entryHash: undefined, entryExpiresAt: undefined });
   const suspending = args.closeOwnership && row && row.suspendedAt === undefined;
   if (suspending) await ctx.db.patch(row._id, { suspendedAt: Date.now() });
   if (suspending || pilot.setupEnabled || pilot.intakeEnabled || pilot.issueEnabled || pilot.entryHash !== undefined) await audit(ctx, pilot, "deployment_owner", "closePilot", pilot._id);
   return { closed: true, suspended: Boolean(row && (row.suspendedAt !== undefined || args.closeOwnership)) };
 } });
-// Operator cleanup is limited to an exactly recorded pilot handoff with no project
-// consent. Bound grants remain subject to the recipient's Disconnect flow.
+// A fresh grant created after link revocation has no request/issuance record.
+// Only its authenticated recipient can associate that exact handoff with their
+// revoked pilot link. This records scope for cleanup and creates no authority.
+export const recordFreshCleanupHandoff = mutation({ args: { handoffId: v.string(), linkId: v.id("identityLinks"), generation: v.number() }, handler: async (ctx, args) => {
+  const user = await sessionUser(ctx);
+  const marker = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", args.linkId)).unique();
+  if (!marker) return missing();
+  const pilot = await pilotById(ctx, marker.pilotId);
+  if (!pilot.emergencyReady) return missing();
+  const link = await exactIssued(ctx, pilot, args.linkId, args.generation);
+  const handoff = await exactHandoff(ctx, args.handoffId, user._id);
+  if (link.userId !== user._id || link.revokedAt === undefined || !handoff || handoff.grantCreatedAt < link.revokedAt) return missing();
+  if (await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", handoff.grantId)).unique()) return missing();
+  await recordPilotHandoff(ctx, pilot, handoff);
+  return { status: "recorded" as const };
+} });
+
+// Only an affirmative, exact component revocation with an atomic local receipt
+// proves cutoff. A missing grant on the bounded inventory cannot do so.
 export const cleanUnboundGrant = internalMutation({ args: { pilotId: v.id("ownerPilots"), handoffId: v.string() }, handler: async (ctx, args) => {
   if (!/^[a-f0-9]{64}$/.test(args.handoffId)) return missing();
   const pilot = await pilotById(ctx, args.pilotId);
   const row = await ctx.db.query("ownerPilotHandoffs").withIndex("by_handoff", q => q.eq("handoffId", args.handoffId)).unique();
   if (!row || row.pilotId !== pilot._id) return missing();
-  if (row.cleanedAt !== undefined) return { cleanedAt: row.cleanedAt };
+  if (row.cutoffEvidence === "component_revoked" && row.cleanedAt !== undefined) return { status: "cutoff" as const, cleanedAt: row.cleanedAt, evidence: row.cutoffEvidence };
+  if (!pilot.emergencyReady) return missing();
   const handoff = await ctx.db.query("connectHandoffs").withIndex("by_stable_id", q => q.eq("id", row.handoffId)).unique();
   const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", row.grantId)).unique();
   if (!handoff || handoff.userId !== row.userId || handoff.grantId !== row.grantId || handoff.state === "completed" || connection) return missing();
-  const grant = await currentGrant(ctx, row.userId, row.grantId);
-  if (grant.clientId !== handoff.clientId || grant.resource !== handoff.resource || grant._creationTime !== handoff.grantCreatedAt) return missing();
-  await ctx.runMutation(components.mcp.grants.revoke, { userId: row.userId, grantId: row.grantId });
+  // The marker was created only after checking the exact grant, and handoff
+  // identity is immutable. The component's exact owner/ID mutation can still
+  // find a grant beyond the newest-200 inventory window.
+  const confirmed = await ctx.runMutation(components.mcp.grants.revoke, { userId: row.userId, grantId: row.grantId });
+  if (confirmed !== true) return { status: "unconfirmed" as const };
   const cleanedAt = Date.now();
-  await ctx.db.patch(row._id, { cleanedAt });
-  await audit(ctx, pilot, "deployment_owner", "cleanUnboundGrant", row._id);
-  return { cleanedAt };
+  const evidence = "component_revoked" as const;
+  await ctx.db.patch(row._id, { cleanedAt, cutoffEvidence: evidence });
+  await audit(ctx, pilot, "deployment_owner", "cleanUnboundGrant", row._id, evidence);
+  return { status: "cutoff" as const, cleanedAt, evidence };
 } });
 export const sweep = internalMutation({ args: {}, handler: async ctx => {
   const now = Date.now();
   const requests = await ctx.db.query("ownerLinkRequests").withIndex("by_purge", q => q.lte("purgeAt", now)).take(100);
+  const submissions = await ctx.db.query("ownerRequestSubmissions").withIndex("by_purge", q => q.lte("purgeAt", now)).take(100);
   const intents = await ctx.db.query("ownerIntents").withIndex("by_expiry", q => q.lte("expiresAt", now)).take(100);
   const limits = await ctx.db.query("ownerLinkingLimits").withIndex("by_reset", q => q.lte("resetAt", now)).take(100);
   for (const row of requests) await ctx.db.delete(row._id);
+  for (const row of submissions) await ctx.db.delete(row._id);
   for (const row of limits) await ctx.db.delete(row._id);
   for (const row of intents) {
     const attestation = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", row._id)).unique();
