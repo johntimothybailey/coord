@@ -20,6 +20,8 @@ type UserId = Doc<"users">["_id"];
 type Request = Doc<"ownerLinkRequests">;
 type SetupEvidence = NonNullable<Awaited<ReturnType<typeof mappedControl>>>;
 const issueActions = ["issueOwn", "issueTeammate"] as const;
+const closesWithPilot = (action: Intent["action"]) => action === "appoint" || action === "openEntry" || issueActions.some(issue => issue === action);
+const closedSince = (pilot: Pilot, intent: Intent) => closesWithPilot(intent.action) && (intent.setupEpoch ?? 0) !== (pilot.setupEpoch ?? 0);
 const missing = () => fail("FORBIDDEN", "Owner linking unavailable");
 const stale = () => fail("IDEMPOTENCY_CONFLICT", "Review changed; read status and prepare a fresh review");
 const live = (until: number | undefined) => typeof until === "number" && Number.isFinite(until) && until > Date.now();
@@ -97,6 +99,67 @@ async function ownLinkView(ctx: Ctx, linkId: Doc<"identityLinks">["_id"], userId
     activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt, scopes: link.scopes, active: link.active,
     revoked: link.revokedAt !== undefined, selectable };
 }
+type Handoff = Doc<"connectHandoffs">;
+type HandoffTarget = Doc<"ownerHandoffSelections">["target"];
+const handoffSelection = (ctx: Ctx, grantId: string) =>
+  ctx.db.query("ownerHandoffSelections").withIndex("by_grant", q => q.eq("grantId", grantId)).unique();
+
+async function selectionTarget(ctx: Ctx, target: HandoffTarget, pilot: Pilot, userId: UserId) {
+  if ("requestId" in target) {
+    const request = await ctx.db.get(target.requestId);
+    if (request?.pilotId !== pilot._id || request.userId !== userId) return { invalid: true as const };
+    return { linkId: request.linkId, waiting: stateOf(request) === "pending" };
+  }
+  const effect = await ctx.db.query("ownerEffects").withIndex("by_intent", q => q.eq("intentId", target.intentId)).unique();
+  if (effect) {
+    if (effect.pilotId !== pilot._id || effect.actorId !== userId || effect.action !== "issueOwn" || !effect.linkId) return { invalid: true as const };
+    return { linkId: effect.linkId, waiting: false };
+  }
+  const intent = await ctx.db.get(target.intentId);
+  if (!intent) return { waiting: false };
+  if (intent.pilotId !== pilot._id || intent.userId !== userId || intent.action !== "issueOwn") return { invalid: true as const };
+  return { waiting: !intent.terminal && !closedSince(pilot, intent) && live(intent.expiresAt) &&
+    (intent.proofExpiresAt === undefined || live(intent.proofExpiresAt)) };
+}
+
+async function selectForHandoff(ctx: MutationCtx, pilot: Pilot, handoff: Handoff, target: HandoffTarget) {
+  const before = await handoffSelection(ctx, handoff.grantId);
+  const row = { pilotId: pilot._id, handoffId: handoff._id, userId: handoff.userId, grantId: handoff.grantId, target };
+  if (!before) { await ctx.db.insert("ownerHandoffSelections", row); return; }
+  if (before.pilotId !== pilot._id || before.userId !== handoff.userId) return missing();
+  if (canonical(before.target) === canonical(target)) return;
+  const previous = await selectionTarget(ctx, before.target, pilot, handoff.userId);
+  if (previous.invalid || previous.linkId || previous.waiting) return stale();
+  await ctx.db.replace(before._id, row);
+}
+
+// The caller has authenticated the pending handoff and its live grant. Another
+// grant for the same account cannot inherit the selected project link.
+export async function pilotHandoffSelection(ctx: Ctx, handoff: Handoff) {
+  const selected = await handoffSelection(ctx, handoff.grantId);
+  if (!selected) return null;
+  const unavailable = { state: "unavailable" as const };
+  const original = await ctx.db.get(selected.handoffId);
+  if (!original || selected.userId !== handoff.userId || original.userId !== handoff.userId ||
+      original.grantId !== handoff.grantId || original.clientId !== handoff.clientId ||
+      original.resource !== handoff.resource || original.grantCreatedAt !== handoff.grantCreatedAt ||
+      original.absoluteExpiresAt !== handoff.absoluteExpiresAt) return unavailable;
+  if (original._id !== handoff._id) {
+    if ((original.attempt ?? 1) >= (handoff.attempt ?? 1) ||
+        (original.state !== "cancelled" && !(original.state === "pending" && !live(original.expiresAt)))) return unavailable;
+    const latest = await ctx.db.query("connectHandoffs").withIndex("by_grant_attempt", q => q.eq("grantId", handoff.grantId)).order("desc").first();
+    if (latest?._id !== handoff._id) return unavailable;
+  }
+  const pilot = await pilotById(ctx, selected.pilotId);
+  const target = await selectionTarget(ctx, selected.target, pilot, handoff.userId);
+  if (target.waiting) return { state: "waiting" as const };
+  const linkId = target.linkId;
+  if (!linkId) return unavailable;
+  const link = await ownLinkView(ctx, linkId, handoff.userId);
+  const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", linkId)).unique();
+  return link?.selectable && issued?.pilotId === selected.pilotId && issued.generation === link.generation ? { state: "selected" as const, link } : unavailable;
+}
+
 const requestView = (row: Request) => ({ requestId: row._id, state: stateOf(row), expiresAt: row.expiresAt,
   ...(stateOf(row) === "pending" ? { reference: row.reference } : {}) });
 export const requestAccess = mutation({
@@ -130,7 +193,10 @@ export const requestAccess = mutation({
     const queued = ctx.db.query("ownerLinkRequests").withIndex("by_pending_user", q => q.eq("pilotId", pilot._id).eq("userId", userId).eq("state", "pending").gt("expiresAt", Date.now()));
     const pending = await queued.unique();
     if (pending) {
-      if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+      if (handoff) {
+        await selectForHandoff(ctx, pilot, handoff, { requestId: pending._id });
+        await recordPilotHandoff(ctx, pilot, handoff);
+      }
       await ctx.db.insert("ownerRequestSubmissions", { userId, submissionId: args.submissionId, payloadHash, requestId: pending._id, purgeAt: pending.purgeAt });
       return { status: "recorded" as const, ...requestView(pending) };
     }
@@ -141,7 +207,10 @@ export const requestAccess = mutation({
       state: "pending" as const, revision: 1, expiresAt: now + day, purgeAt: now + 7 * day };
     const id = await ctx.db.insert("ownerLinkRequests", row);
     await ctx.db.insert("ownerRequestSubmissions", { userId, submissionId: args.submissionId, payloadHash, requestId: id, purgeAt: row.purgeAt });
-    if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+    if (handoff) {
+      await selectForHandoff(ctx, pilot, handoff, { requestId: id });
+      await recordPilotHandoff(ctx, pilot, handoff);
+    }
     await audit(ctx, pilot, userId, "request", id);
     return { status: "recorded" as const, requestId: id, state: row.state, expiresAt: row.expiresAt, reference: row.reference };
   },
@@ -193,7 +262,7 @@ export const dashboard = query({ args: {}, handler: async ctx => {
 async function mappedControl(ctx: Ctx, pilot: Pilot, intent: Intent) {
   // This build has no qualified entry point to create a provider attestation,
   // mapping or witness. Reading existing trusted records is not provider auth.
-  if ((intent.setupEpoch ?? 0) !== (pilot.setupEpoch ?? 0) || !pilot.setupEnabled || !pilot.emergencyReady || (pilot.policy !== "solo_allowed" && pilot.policy !== "witness_required") ||
+  if (!pilot.setupEnabled || !pilot.emergencyReady || (pilot.policy !== "solo_allowed" && pilot.policy !== "witness_required") ||
       !Number.isSafeInteger(pilot.policyRevision) || pilot.policyRevision < 1 || await appointment(ctx, pilot)) return missing();
   const record = await ctx.db.query("ownerSetupAttestations").withIndex("by_intent", q => q.eq("intentId", intent._id)).unique();
   if (!record || record.pilotId !== pilot._id || record.deployment !== pilot.deployment || record.backendId !== pilot.backendId ||
@@ -237,9 +306,10 @@ async function exactIssued(ctx: Ctx, pilot: Pilot, linkId: Doc<"identityLinks">[
 }
 async function plan(ctx: Ctx, intent: Intent) {
   const pilot = await pilotById(ctx, intent.pilotId);
-  if (intent.terminal || !live(intent.expiresAt)) return stale();
+  if (intent.terminal || !live(intent.expiresAt) || closedSince(pilot, intent)) return stale();
   const base = { version: 1, action: intent.action, id: intent._id, actor: intent.userId, session: intent.session,
-    deployment: pilot.deployment, backendId: pilot.backendId, projectId: pilot.projectId, expiry: intent.expiresAt };
+    deployment: pilot.deployment, backendId: pilot.backendId, projectId: pilot.projectId, expiry: intent.expiresAt,
+    ...(closesWithPilot(intent.action) ? { closeGeneration: intent.setupEpoch ?? 0 } : {}) };
   if (intent.action === "appoint") {
     const qualification = await mappedControl(ctx, pilot, intent);
     const reviewed = await appointmentReview(ctx, pilot, intent, qualification);
@@ -330,13 +400,16 @@ export const prepare = mutation({
     }
     const now = Date.now();
     const intentId = await ctx.db.insert("ownerIntents", { ...who, pilotId: pilot._id, action: args.action, termsAt: now, expiresAt: now + intentWindow,
-      ...(args.action === "appoint" ? { setupEpoch: pilot.setupEpoch ?? 0 } : {}),
+      ...(closesWithPilot(args.action) ? { setupEpoch: pilot.setupEpoch ?? 0 } : {}),
       ...(args.requestId ? { requestId: args.requestId } : {}), ...(args.linkId ? { linkId: args.linkId, generation: args.generation! } : {}),
       ...(referenceHash ? { referenceHash } : {}) });
     if (args.action === "appoint") return { status: "control_required" as const, intentId, account: who.userId, deployment: pilot.deployment, projectId: pilot.projectId };
     const intent = (await ctx.db.get(intentId))!;
     const reviewed = await plan(ctx, intent);
-    if (handoff) await recordPilotHandoff(ctx, pilot, handoff);
+    if (handoff) {
+      await selectForHandoff(ctx, pilot, handoff, { intentId });
+      await recordPilotHandoff(ctx, pilot, handoff);
+    }
     return { status: "review" as const, intentId, digest: await digest(canonical(reviewed.tuple)), review: reviewed.view };
   },
 });
@@ -451,9 +524,9 @@ export const receipt = query({ args: selector, handler: async (ctx, args) => {
     if (intent?.userId !== who.userId) return { status: "unavailable" as const };
     if (intent.terminal) return { status: intent.terminal };
     if (!live(intent.expiresAt) || (intent.proofExpiresAt !== undefined && !live(intent.proofExpiresAt))) return { status: "stale" as const };
-    if (intent.action === "appoint") {
+    if (closesWithPilot(intent.action)) {
       const pilot = await pilotById(ctx, intent.pilotId);
-      if ((pilot.setupEpoch ?? 0) !== (intent.setupEpoch ?? 0)) return { status: "stale" as const };
+      if (closedSince(pilot, intent)) return { status: "stale" as const };
     }
     return { status: "pending" as const };
   }

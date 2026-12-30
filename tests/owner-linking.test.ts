@@ -21,7 +21,7 @@ type Id<T extends Parameters<BackendFixture["seed"]>[0]> = Doc<T>["_id"];
 type Row = Record<string, unknown>;
 type DecisionArgs = {
   action: "issueOwn" | "issueTeammate" | "deny" | "revoke" | "openEntry";
-  requestId?: Id<"ownerLinkRequests">; reference?: string; linkId?: Id<"identityLinks">; generation?: number;
+  requestId?: Id<"ownerLinkRequests">; reference?: string; linkId?: Id<"identityLinks">; generation?: number; handoffId?: string;
 };
 type Result = {
   status?: string; state?: string; intentId?: Id<"ownerIntents">; requestId?: Id<"ownerLinkRequests">;
@@ -225,6 +225,81 @@ test("closing and re-enabling setup retires prior attestations and proofs while 
   assert.equal((await resultOf(f.call(actions.finish, { intentId: fresh, response: await start(fresh) }))).status, "committed");
 });
 
+test("closing retires issuance and entry proofs even after reopening with the owner retained", async () => {
+  const { f, pilot, user, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const code = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+  f.currentUser = teammate;
+  const request = await resultOf(f.call(actions.requestAccess, { code, submissionId: "before_close" }));
+  f.currentUser = user;
+  const issued = await f.call(installLink, { id: "control", generation: 1, userId: f.seed("users", { enabled: true, createdAt: Date.now() }) as Id<"users">,
+    backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"],
+    activationExpiresAt: Date.now() + 10_000, expiresAt: Date.now() + 20_000 }) as { linkId: Id<"identityLinks">; generation: number };
+  f.seed("ownerIssuedLinks", { pilotId: pilot, ...issued });
+  const revoke = await reviewAction({ action: "revoke", ...issued });
+  f.patch(pilot, { entryHash: undefined, entryExpiresAt: undefined });
+  const entry = await reviewAction({ action: "openEntry" });
+  const own = await reviewAction({ action: "issueOwn" });
+  const team = await reviewAction({ action: "issueTeammate", requestId: request.requestId!, reference: request.reference! });
+  const preparedOnly = await resultOf(f.call(actions.prepare, { pilotId: pilot, action: "issueOwn" }));
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: false });
+  f.patch(pilot, { setupEnabled: true, intakeEnabled: true, issueEnabled: true });
+  for (const reviewed of [entry, own, team]) {
+    assert.equal((await resultOf(f.call(actions.receipt, { intentId: reviewed.intentId }))).status, "stale");
+    assert.equal((await resultOf(f.call(actions.finish, reviewed))).status, "stale");
+  }
+  await assert.rejects(f.call(actions.review, { intentId: preparedOnly.intentId! }));
+  assert.equal(f.rows.get(pilot)?.entryHash, undefined);
+  assert.equal(f.table("identityLinks").length, 1);
+  assert.equal((await resultOf(f.call(actions.finish, revoke))).status, "committed");
+  assert.equal((await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn" })))).status, "committed");
+});
+
+test("the exact pilot request follows only its authenticated handoff and an eligible same-grant retry", async () => {
+  const { f, user, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const code = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+  const now = Date.now();
+  const resource = site + "/mcp";
+  const grant = { userId: teammate, kind: "oauth", clientId: "fixture-host", resource, scopes: ["coord:read"] };
+  const createGrant = () => { const id = f.fake("fixtureGrants", grant); f.patch(id, { _creationTime: now }); return id; };
+  const selectedGrant = createGrant(), unrelatedGrant = createGrant();
+  const add = (id: string, grantId: string, attempt: number) => {
+    f.seed("connectHandoffs", { id, grantId, attempt, userId: teammate, clientId: grant.clientId, resource, originalScopes: grant.scopes,
+      grantCreatedAt: now, absoluteExpiresAt: now + 86_400_000, expiresAt: now + 600_000, state: "pending" });
+  };
+  const original = "a".repeat(64), otherTab = "b".repeat(64), retry = "c".repeat(64);
+  add(original, selectedGrant, 1);
+  add(otherTab, unrelatedGrant, 1);
+  f.seed("projects", { ...f.find("projects", "project"), id: "other-project", backendId: "other-backend" });
+  f.seed("credentials", { ...f.find("credentials", "agent"), id: "other-agent", backendId: "other-backend", projectIds: ["other-project"] });
+  const control = await f.call(installLink, { id: "other-link", generation: 1, userId: teammate, backendId: "other-backend",
+    projectId: "other-project", sourceCredentialId: "other-agent", scopes: ["coord:read"], activationExpiresAt: now + 10_000, expiresAt: now + 20_000 }) as { linkId: Id<"identityLinks">; generation: number };
+  f.currentUser = teammate;
+  await f.call(activateLink, control);
+  const previouslyReviewed = await resultOf(f.call(connect.review, { handoffId: original, ...control }));
+  const req = await resultOf(f.call(actions.requestAccess, { code, submissionId: "intended", handoffId: original }));
+  const selection = (id: string) => f.call(connect.status, { handoffId: id }) as Promise<{ pilotSelection?: { state: string; link?: { linkId: string } } }>;
+  assert.equal((await selection(original)).pilotSelection?.state, "waiting");
+  assert.equal((await selection(otherTab)).pilotSelection, undefined);
+  await assert.rejects(f.call(connect.review, { handoffId: original, ...control }));
+  await assert.rejects(f.call(connect.complete, { handoffId: original, ...control, digest: previouslyReviewed.digest! }));
+  await f.call(connect.review, { handoffId: otherTab, ...control });
+  f.currentUser = user;
+  const link = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueTeammate", requestId: req.requestId!, reference: req.reference! })));
+  f.currentUser = teammate;
+  assert.equal((await selection(original)).pilotSelection?.link?.linkId, link.linkId);
+  const exact = { linkId: link.linkId!, generation: link.generation! };
+  await f.call(activateLink, exact);
+  await f.call(connect.cancel, { handoffId: original });
+  add(retry, selectedGrant, 2);
+  assert.equal((await selection(original)).pilotSelection, undefined);
+  assert.equal((await selection(retry)).pilotSelection?.link?.linkId, link.linkId);
+  assert.equal((await selection(otherTab)).pilotSelection, undefined);
+  await assert.rejects(f.call(connect.review, { handoffId: retry, ...control }));
+  await f.call(connect.review, { handoffId: retry, ...exact });
+});
+
 test("scoped receipts distinguish pending, abandoned and historical success from current link eligibility", async () => {
   const { f, user, teammate, appoint, reviewAction } = await setup();
   await appoint();
@@ -254,16 +329,6 @@ test("scoped receipts distinguish pending, abandoned and historical success from
 test("separate own issue, explicit activation, and exact revoke after source loss and pilot closure", async () => {
   const { f, pilot, user, appoint, reviewAction } = await setup();
   await appoint();
-  const decision = await reviewAction({ action: "issueOwn" });
-  const issued = await resultOf(f.call(actions.finish, decision));
-  assert.equal(issued.status, "committed");
-  assert.deepEqual(f.table("identityLinks")[0]!.scopes, ["coord:read"]);
-  assert.equal(f.table("identityLinks")[0]!.active, false);
-  assert.equal(f.table("mcpConnections").length, 0);
-  assert.equal(f.table("memberships")[0]!.active, false);
-  await f.call(activateLink, { linkId: issued.linkId!, generation: issued.generation! });
-  assert.equal(f.table("identityLinks")[0]!.active, true);
-  assert.equal(f.table("mcpConnections").length, 0);
   const date = Date.now();
   const resource = site + "/mcp";
   const grantId = f.fake("fixtureGrants", { userId: user, kind: "oauth", clientId: "host", resource, scopes: ["coord:read", "coord:propose"] });
@@ -273,6 +338,17 @@ test("separate own issue, explicit activation, and exact revoke after source los
     originalScopes: ["coord:read", "coord:propose"], absoluteExpiresAt: date + 86_400_000,
     createdAt: date, expiresAt: date + 600_000, state: "pending" };
   f.seed("connectHandoffs", handoff);
+  const decision = await reviewAction({ action: "issueOwn", handoffId });
+  assert.deepEqual(await f.call(connect.status, { handoffId }), { state: "pending", pilotSelection: { state: "waiting" } });
+  const issued = await resultOf(f.call(actions.finish, decision));
+  assert.equal(issued.status, "committed");
+  assert.deepEqual(f.table("identityLinks")[0]!.scopes, ["coord:read"]);
+  assert.equal(f.table("identityLinks")[0]!.active, false);
+  assert.equal(f.table("mcpConnections").length, 0);
+  assert.equal(f.table("memberships")[0]!.active, false);
+  await f.call(activateLink, { linkId: issued.linkId!, generation: issued.generation! });
+  assert.equal(f.table("identityLinks")[0]!.active, true);
+  assert.equal(f.table("mcpConnections").length, 0);
   const selection = { handoffId, linkId: issued.linkId!, generation: issued.generation! };
   const exact = await resultOf(f.call(connect.review, selection));
   await f.call(connect.complete, { ...selection, digest: exact.digest! });

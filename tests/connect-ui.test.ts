@@ -48,7 +48,7 @@ const noteOf = (card: Element) => descend(card).find(child => child.className ==
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
-async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
+async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; pilotSelection?: () => unknown; restoredHandoff?: string; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
@@ -143,7 +143,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       case "oauthAuthority:revokeConnection": { if (args.connectionId === connection.connectionId) connection.revoked = true; for (const page of options.listing?.connections ?? []) for (const row of page) if (row.connectionId === args.connectionId) row.revoked = true; value = { revoked: true }; break; }
       // failStatus reproduces the live refusal: currentConnection refuses a revoked row, so
       // connect:status stops returning any state for the handoff bound to it.
-      case "connect:status": { if (failStatus) throw new Error("Synthetic refused handoff"); value = { state }; break; }
+      case "connect:status": { if (failStatus) throw new Error("Synthetic refused handoff"); const pilotSelection = options.pilotSelection?.(); value = { state, ...(pilotSelection === undefined ? {} : { pilotSelection }) }; break; }
       case "connect:review": value = options.review ? await options.review(args) : { state, review: { handoffId: args.handoffId, grantId: "grant", userId, clientId: "client", resource: backend.replace(".cloud", ".site") + "/mcp", grantCreatedAt: Date.now() - 1_000, backendId: "backend", projectId: "project", sourceCredentialId: "agent", linkId: args.linkId, generation: args.generation, scopes: ["coord:read"], absoluteExpiresAt: connection.absoluteExpiresAt }, digest: "d".repeat(64) }; break;
       case "connect:complete": state = "authorized_awaiting_host"; value = { state, projectId: "project", absoluteExpiresAt: connection.absoluteExpiresAt }; break;
       case "connect:cancel": state = "cancelled"; value = { state }; break;
@@ -176,6 +176,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
     const id = [...elements].find(([, element]) => element === node)?.[0];
     return (ancestry.get(id ?? "") ?? []).every(ancestor => !get(ancestor).hidden);
   };
+  if (options.restoredHandoff) storage.setItem(`coord-connect:${backend}:flow`, JSON.stringify({ handoff: options.restoredHandoff }));
   await startConnect();
   const submit = async () => { get("signin-form").onsubmit!({ preventDefault() {} }); await until(() => !get("login").disabled); };
   // Reaching the signed-in page now costs exactly one click for a username the server reports
@@ -1123,6 +1124,7 @@ test("pilot request and later exact activation work in the original handoff tab 
   const initial: Row[] = [];
   f = await browser("?handoff=" + handoffId, {
     existing: true,
+    pilotSelection: () => !requested ? undefined : issued ? { state: "selected", link: { ...f.link, revoked: false } } : { state: "waiting" },
     listing: { links: [initial, []] },
     pilot: (path, args) => {
       if (path === "ownerLinking:requestAccess") {
@@ -1159,6 +1161,38 @@ test("pilot request and later exact activation work in the original handoff tab 
     assert.deepEqual(f.calls.filter(call => call.path === "connect:review").map(call => call.args.linkId), ["link"]);
     assert.equal(f.calls.filter(call => call.path === "connect:complete").length, 0);
   } finally { f.restore(); }
+});
+
+test("a pilot tab keeps its exact target through failed pagination and reload, without promoting it in another tab", async () => {
+  const selected = { ...activeRow("exact-pilot"), revoked: false, pilotIssued: true };
+  const dashboard = () => ({ own: [{ state: "issued", link: selected }], ownIssued: [], owner: null });
+  const legacy = activeRow("legacy-control");
+  const original = "d".repeat(64);
+  const unrelated = await browser("?handoff=" + "e".repeat(64), { existing: true, pilot: dashboard, listing: { links: [[legacy, selected]] } });
+  try {
+    await unrelated.signIn("same-account");
+    assert.equal(unrelated.calls.find(call => call.path === "connect:review")?.args.linkId, legacy.linkId);
+  } finally { unrelated.restore(); }
+  const reloaded = await browser("", { existing: true, restoredHandoff: original, pilot: dashboard,
+    pilotSelection: () => ({ state: "selected", link: selected }), listing: { links: [[legacy], []] } });
+  try {
+    await reloaded.signIn("same-account");
+    assert.equal(reloaded.calls.find(call => call.path === "connect:review")?.args.handoffId, original);
+    assert.equal(reloaded.calls.find(call => call.path === "connect:review")?.args.linkId, selected.linkId);
+    reloaded.click("secondary-toggle");
+    reloaded.setFailPage("links");
+    reloaded.click(control(reloaded.get("links"), "Show more project links")!);
+    await until(() => !!control(reloaded.get("links"), "Reload project links"));
+    assert.equal(reloaded.visible("complete"), true);
+    assert(reloaded.calls.filter(call => call.path === "connect:review").every(call => call.args.linkId === selected.linkId));
+    reloaded.setFailStatus(true);
+    reloaded.click("refresh");
+    await until(() => reloaded.get("complete").hidden && !reloaded.get("refresh").disabled);
+    reloaded.setFailStatus(false);
+    reloaded.click("refresh");
+    await until(() => reloaded.visible("complete") && !reloaded.get("refresh").disabled);
+    assert(reloaded.calls.filter(call => call.path === "connect:review").every(call => call.args.linkId === selected.linkId));
+  } finally { reloaded.restore(); }
 });
 
 test("a lost owner finish response offers scoped cancellation and allows fresh review after readback", async () => {

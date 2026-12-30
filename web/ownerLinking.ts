@@ -6,7 +6,7 @@ export type PilotLink = {
   linkId: string; backendId: string; projectId: string; sourceCredentialId: string; generation: number;
   activationExpiresAt: number; expiresAt: number; scopes: string[]; active: boolean; selectable: boolean; revoked: boolean;
 };
-function pilotLink(value: unknown): value is PilotLink {
+export function pilotLink(value: unknown): value is PilotLink {
   if (!value || typeof value !== "object") return false;
   const link = object(value);
   return [link.linkId, link.backendId, link.projectId, link.sourceCredentialId].every(id => typeof id === "string" && id.length > 0) &&
@@ -182,7 +182,7 @@ export function ownerLinkingPanel(hooks: Hooks) {
         }
         throw error;
       }
-      if (token !== version) return [];
+      if (token !== version) return;
       body.replaceChildren();
       panel.hidden = false;
       const handoff = hooks.handoff();
@@ -245,7 +245,6 @@ export function ownerLinkingPanel(hooks: Hooks) {
           if (current()) status.textContent = "Fresh handoff recorded for operator cleanup. Cutoff is not yet confirmed.";
         }));
       }
-      return links;
     },
   };
 }

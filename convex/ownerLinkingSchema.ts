@@ -63,6 +63,10 @@ export const ownerLinkingTables = {
     pilotId: v.id("ownerPilots"), handoffId: v.string(), userId: v.id("users"), grantId: v.string(),
     cleanedAt: v.optional(v.number()), cutoffEvidence: v.optional(v.literal("component_revoked")),
   }).index("by_handoff", ["handoffId"]),
+  ownerHandoffSelections: defineTable({
+    pilotId: v.id("ownerPilots"), handoffId: v.id("connectHandoffs"), userId: v.id("users"), grantId: v.string(),
+    target: v.union(v.object({ requestId: v.id("ownerLinkRequests") }), v.object({ intentId: v.id("ownerIntents") })),
+  }).index("by_grant", ["grantId"]),
   ownerLinkingLimits: defineTable({ key: v.string(), resetAt: v.number(), attempts: v.number() })
     .index("by_key", ["key"]).index("by_reset", ["resetAt"]),
 };

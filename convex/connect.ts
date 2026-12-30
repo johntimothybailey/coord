@@ -7,6 +7,7 @@ import { bindOAuth, consentForSession, currentConnection, currentGrant, currentL
 import type { AuthorityCtx } from "./oauthAuthority.js";
 import { CONNECTION_CAP_MS } from "./oauthPolicy.js";
 import { CONNECT_BASELINE_SCOPE, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE, connectConsentSelection, connectExcludedScopes, connectOfferedSubset } from "../src/oauth-scopes.js";
+import { pilotHandoffSelection } from "./ownerLinking.js";
 import { CAPABILITIES, CLIENT_VERSION, PROTOCOL_VERSION } from "../src/protocol.js";
 
 export const HANDOFF_TTL_MS = 10 * 60_000;
@@ -71,6 +72,12 @@ async function handoffGrant(ctx: AuthorityCtx, handoff: Doc<"connectHandoffs">) 
 }
 async function reviewTuple(ctx: QueryCtx | MutationCtx, handoff: Doc<"connectHandoffs">, linkId: Doc<"identityLinks">["_id"], generation: number) {
   const grant = await handoffGrant(ctx, handoff);
+  if (handoff.state === "pending") {
+    const pilot = await pilotHandoffSelection(ctx, handoff);
+    if (pilot && (pilot.state !== "selected" || pilot.link.linkId !== linkId || pilot.link.generation !== generation)) {
+      fail("FORBIDDEN", "This handoff requires its intended pilot project link");
+    }
+  }
   const { link, source, membership } = await currentLink(ctx, await ctx.db.get(linkId));
   if (link.userId !== handoff.userId || link.generation !== generation) fail("FORBIDDEN", "Exact own project link required");
   // Workflow-limited Connect consent: read is the baseline, and proposal or human
@@ -300,7 +307,11 @@ export const linkPage = query({ args: browseArgs, handler: async (ctx, args) => 
   const user = await sessionUser(ctx);
   const page = await ownLinks(ctx, user._id, args.cursor, browseSize(args.pageSize));
   const links = [];
-  for (const link of page.page) { const state = await linkState(ctx, link); links.push({ ...linkRow(link, state), selectable: state.selectable }); }
+  for (const link of page.page) {
+    const state = await linkState(ctx, link);
+    const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", link._id)).unique();
+    links.push({ ...linkRow(link, state), selectable: state.selectable, ...(issued ? { pilotIssued: true } : {}) });
+  }
   return { links, complete: page.isDone, nextCursor: page.isDone ? null : page.continueCursor };
 } });
 export const connectionPage = query({ args: browseArgs, handler: async (ctx, args) => {
@@ -333,7 +344,11 @@ export const status = query({ args: selector, handler: async (ctx, args) => {
   const handoff = await ownHandoff(ctx, args.handoffId);
   const state = stateOf(handoff);
   if (handoff.state !== "completed") {
-    if (state === "pending") await handoffGrant(ctx, handoff);
+    if (state === "pending") {
+      await handoffGrant(ctx, handoff);
+      const pilotSelection = await pilotHandoffSelection(ctx, handoff);
+      if (pilotSelection) return { state, pilotSelection };
+    }
     return { state };
   }
   await handoffGrant(ctx, handoff);
