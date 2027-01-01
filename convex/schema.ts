@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { ownerLinkingTables } from "./ownerLinkingSchema.js";
 
 export const mcpClientInfo = v.object({ name: v.string(), version: v.string() });
 const clientObservation = v.object({ provenance: v.literal("self_reported"), reportedOrigin: v.literal("local_mcp_initialize"), clientInfo: mcpClientInfo, credentialId: v.string(), observedAt: v.number() });
@@ -22,6 +23,7 @@ export const oauthLineage = {
   absoluteExpiresAt: v.optional(v.number()),
 };
 export default defineSchema({
+  ...ownerLinkingTables,
   // attempt numbers the successive Connect attempts of one OAuth grant. It is optional so
   // that rows written before numbering existed validate unchanged; connect.ts reads a
   // missing value as attempt 1, which is what makes a grant that already holds a single

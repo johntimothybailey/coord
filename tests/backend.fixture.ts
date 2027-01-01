@@ -8,6 +8,8 @@ import type { DefaultFunctionArgs } from "convex/server";
 // No deployment, host qualification or real two-client ownership claim is implied.
 // Only the indexes declared below are ordered; any other index keeps insertion order.
 const indexes: Record<string, string[]> = {
+  "ownerIssuedLinks.by_pilot": ["pilotId"],
+  "ownerIntents.by_session_expiry": ["userId", "session", "terminal", "expiresAt"],
   // A missing attempt sorts below every number here, exactly as a missing field does in a
   // Convex index, so a row written before attempts were numbered stays the lowest attempt.
   "connectHandoffs.by_grant_attempt": ["grantId", "attempt"],

@@ -7,6 +7,7 @@ import { bindOAuth, consentForSession, currentConnection, currentGrant, currentL
 import type { AuthorityCtx } from "./oauthAuthority.js";
 import { CONNECTION_CAP_MS } from "./oauthPolicy.js";
 import { CONNECT_BASELINE_SCOPE, CONNECT_OFFER_SUMMARY, CONNECT_SCOPE_PURPOSE, connectConsentSelection, connectExcludedScopes, connectOfferedSubset } from "../src/oauth-scopes.js";
+import { pilotGrantRequiresFreshLogin, pilotHandoffSelection } from "./ownerLinking.js";
 import { CAPABILITIES, CLIENT_VERSION, PROTOCOL_VERSION } from "../src/protocol.js";
 
 export const HANDOFF_TTL_MS = 10 * 60_000;
@@ -71,6 +72,12 @@ async function handoffGrant(ctx: AuthorityCtx, handoff: Doc<"connectHandoffs">) 
 }
 async function reviewTuple(ctx: QueryCtx | MutationCtx, handoff: Doc<"connectHandoffs">, linkId: Doc<"identityLinks">["_id"], generation: number) {
   const grant = await handoffGrant(ctx, handoff);
+  if (handoff.state === "pending") {
+    const pilot = await pilotHandoffSelection(ctx, handoff);
+    if (pilot && (pilot.state !== "selected" || pilot.link.linkId !== linkId || pilot.link.generation !== generation)) {
+      fail("FORBIDDEN", "This handoff requires its intended pilot project link");
+    }
+  }
   const { link, source, membership } = await currentLink(ctx, await ctx.db.get(linkId));
   if (link.userId !== handoff.userId || link.generation !== generation) fail("FORBIDDEN", "Exact own project link required");
   // Workflow-limited Connect consent: read is the baseline, and proposal or human
@@ -212,6 +219,14 @@ const connectPageUrl = () => `${new URL(oauthResource()).origin}/connect`;
 const handoffUrl = (id: string) => `${connectPageUrl()}?handoff=${id}`;
 const CONNECT_RETRY_PROMPT = '"Finish connecting Coord again, then show its current project status."';
 const CONNECT_START_PROMPT = '"Finish connecting Coord."';
+const freshHostLogin = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
+function pilotLoginRequired(userId: Doc<"users">["_id"]) {
+  return { userId, linkStatus: "pilot_link_permanently_unavailable" as const,
+    next: `This host login is bound to Coord Application user ID ${userId} and tied to a pilot generation that cannot be used again. Ask the project owner to arrange an eligible link for the intended project before starting fresh authorization. ${freshHostLogin} Review and authorize that exact link in Connect when prompted.` };
+}
+const blockedPilotAttempt = (handoff: Doc<"connectHandoffs">) => ({
+  state: stateOf(handoff), handoffId: handoff.id, expiresAt: handoff.expiresAt, ...pilotLoginRequired(handoff.userId),
+});
 // Plain-language, deterministic next step for whichever host is relaying it. Every state
 // names the exact Application user ID this grant belongs to, that user's link readiness,
 // and one unambiguous human action. A multi-account mismatch is therefore reported at the
@@ -236,6 +251,11 @@ function linkGuidance(readiness: LinkReadiness, browseUrl: string) {
   const linkStatus = readiness.linkStatus;
   if (linkStatus === "active_link_ready") return `That user has an active project link ready to select.`;
   if (linkStatus === "pending_link_needs_activation") return `That user has a project link that is not active yet: choose Activate this project link in section 2 of the Connect page first.`;
+  if (process.env.COORD_OWNER_LINKING_UI === "1" && (linkStatus === "no_selectable_link" || linkStatus === "no_selectable_link_in_recent_history")) {
+    const readiness = linkStatus === "no_selectable_link" ? "This account has no selectable project link." :
+      "No selectable project link appeared in the newest 100 records. Use Show more project links to check older records.";
+    return `${readiness} If the project owner gave you a private request code, use Project access in the same browser tab. Enter the code only in Connect. The request grants no access.`;
+  }
   if (linkStatus === "no_selectable_link_in_recent_history") return `No selectable project link appeared in the newest 100 recorded links for that user, and older links exist that this check did not read. Open ${browseUrl} and choose Show more project links in section 2 to read those older pages: an older active link may still be selectable there. If none is, install and activate an owner link plan for this exact Application user ID, or, if the link was installed for a different username, run a fresh host login signed in as that account.`;
   // Only a read absence reaches the multi-account remedy, which is the one state where a
   // different username is genuinely a candidate explanation.
@@ -247,12 +267,18 @@ type HostStep = { state: "pending"; url: string } | { state: "cancelled" | "expi
 function hostNext(step: HostStep, userId: Doc<"users">["_id"], readiness: LinkReadiness): string {
   const account = `This host login is bound to Coord Application user ID ${userId}.`;
   const link = linkGuidance(readiness, step.state === "pending" ? step.url : connectPageUrl());
-  const fresh = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
   // Cancelling or timing out ends this attempt only, so the ordinary remedy is another
   // attempt from this same chat. The fresh-host-login instruction is kept for the endings a
   // new attempt genuinely cannot follow, so it never sends someone to relogin needlessly.
   const again = `Ask ${CONNECT_START_PROMPT} here again to start a new attempt on this same host login and receive a new browser link. Nothing else was disconnected.`;
-  if (step.state === "pending") return `${account} ${link} Open ${step.url} in a browser, sign in as that exact user, then in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
+  if (step.state === "pending") {
+    const open = `Open ${step.url} in a browser and sign in as that exact user.`;
+    if (readiness.linkStatus !== "active_link_ready" && readiness.linkStatus !== "pending_link_needs_activation") {
+      return `${account} ${open} ${link} Project consent becomes available only when a current project link is active.`;
+    }
+    const when = readiness.linkStatus === "pending_link_needs_activation" ? "After activating the intended link, " : "Then ";
+    return `${account} ${link} ${open} ${when}in section 4 review the displayed exact connection and choose Authorize this exact project connection. Come back to this chat and ask ${CONNECT_RETRY_PROMPT} Project access is not connected until that check runs.`;
+  }
   if (step.state === "authorized_awaiting_host") return `${account} ${link} Exact project consent is recorded, but this host has not bound it yet: ask ${CONNECT_RETRY_PROMPT} Nothing is connected until that check runs.`;
   // The same per-grant caution coord_finish_connect gives: naming a reconnect beside a
   // restart here sent the human down the one path that discards the binding they just made.
@@ -262,10 +288,10 @@ function hostNext(step: HostStep, userId: Doc<"users">["_id"], readiness: LinkRe
   if (step.state === "connected") return `${account} ${link} This grant is bound and a real project status read succeeded. If project tools are missing, restart this host's session. Do not re-authenticate or re-run its login to refresh them: Connect state is per grant, so a new login mints a new grant that does not carry this connection and must be authorized in the browser again.`;
   if (step.state === "cancelled") return step.restartable
     ? `${account} ${link} This Connect attempt was cancelled, which ended that attempt only; its old browser link is dead for good. ${again}`
-    : `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${fresh}`;
+    : `${account} ${link} This Connect attempt was cancelled and cannot be revived. ${freshHostLogin}`;
   if (step.state === "expired") return step.restartable
     ? `${account} ${link} This Connect attempt expired after its ten-minute window, which ended that attempt only; its old browser link is dead for good. ${again}`
-    : `${account} ${link} This Connect attempt expired or its authority is unavailable. ${fresh}`;
+    : `${account} ${link} This Connect attempt expired or its authority is unavailable. ${freshHostLogin}`;
   return `${account} ${link} No Connect attempt exists for this grant yet. Ask ${CONNECT_START_PROMPT} in an interactive host chat session to open a protected browser handoff for this exact user.`;
 }
 // One place builds the discriminated step, so a pending state and its URL cannot drift apart,
@@ -288,7 +314,13 @@ export const linkPage = query({ args: browseArgs, handler: async (ctx, args) => 
   const user = await sessionUser(ctx);
   const page = await ownLinks(ctx, user._id, args.cursor, browseSize(args.pageSize));
   const links = [];
-  for (const link of page.page) { const state = await linkState(ctx, link); links.push({ ...linkRow(link, state), selectable: state.selectable }); }
+  for (const link of page.page) {
+    const state = await linkState(ctx, link);
+    const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", link._id)).unique();
+    const pilot = issued?.generation === link.generation ? await ctx.db.get(issued.pilotId) : null;
+    links.push({ ...linkRow(link, state), selectable: state.selectable,
+      ...(pilot?.backendId === link.backendId && pilot.projectId === link.projectId ? { pilotIssued: true } : {}) });
+  }
   return { links, complete: page.isDone, nextCursor: page.isDone ? null : page.continueCursor };
 } });
 export const connectionPage = query({ args: browseArgs, handler: async (ctx, args) => {
@@ -298,10 +330,14 @@ export const connectionPage = query({ args: browseArgs, handler: async (ctx, arg
 } });
 export const review = query({ args: reviewArgs, handler: async (ctx, args) => {
   const handoff = await ownHandoff(ctx, args.handoffId);
-  if (stateOf(handoff) !== "pending" && handoff.state !== "completed") return { state: stateOf(handoff), review: null, digest: null, offer: null };
+  const state = stateOf(handoff);
+  if (state === "cancelled" || state === "expired") {
+    const terminal = await terminalHandoffStatus(ctx, handoff, state);
+    return { ...terminal, review: null, digest: null, offer: null };
+  }
   const tuple = await reviewTuple(ctx, handoff, args.linkId, args.generation);
   if (handoff.state === "completed" && (handoff.linkId !== args.linkId || handoff.generation !== args.generation || handoff.reviewDigest !== tuple.digest)) fail("IDEMPOTENCY_CONFLICT", "Completed Connect tuple cannot change");
-  return { state: stateOf(handoff), ...tuple };
+  return { state, ...tuple };
 } });
 export const complete = mutation({ args: { ...reviewArgs, digest: v.string() }, handler: async (ctx, args) => {
   const handoff = await ownHandoff(ctx, args.handoffId);
@@ -317,12 +353,17 @@ export const complete = mutation({ args: { ...reviewArgs, digest: v.string() }, 
   if (handoff.state !== "completed") await ctx.db.patch(handoff._id, { state: "completed", linkId: args.linkId, generation: args.generation, reviewDigest: args.digest });
   return { state: stateOf({ ...handoff, state: "completed" }), projectId: consent.projectId, absoluteExpiresAt: consent.absoluteExpiresAt };
 } });
+async function terminalHandoffStatus(ctx: QueryCtx, handoff: Doc<"connectHandoffs">, state: "cancelled" | "expired") {
+  return await pilotGrantRequiresFreshLogin(ctx, handoff) ? { state, freshGrantRequired: true as const } : { state };
+}
 export const status = query({ args: selector, handler: async (ctx, args) => {
   const handoff = await ownHandoff(ctx, args.handoffId);
   const state = stateOf(handoff);
-  if (handoff.state !== "completed") {
-    if (state === "pending") await handoffGrant(ctx, handoff);
-    return { state };
+  if (state === "cancelled" || state === "expired") return terminalHandoffStatus(ctx, handoff, state);
+  if (state === "pending") {
+    await handoffGrant(ctx, handoff);
+    const pilotSelection = await pilotHandoffSelection(ctx, handoff);
+    return pilotSelection ? { state, pilotSelection } : { state };
   }
   await handoffGrant(ctx, handoff);
   const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", handoff.grantId)).unique();
@@ -367,6 +408,7 @@ export const finish = internalMutation({ args: { bearer: v.string() }, handler: 
   // The lineage of whatever this grant last recorded is checked before it is used to decide
   // anything, so a foreign or re-created grant can neither be reported nor counted against.
   if (handoff && (handoff.userId !== access.user._id || handoff.clientId !== access.grant.clientId || handoff.resource !== access.grant.resource || handoff.grantCreatedAt !== access.grant._creationTime)) fail("UNAUTHORIZED", "Connect attempt mismatch");
+  if (handoff && await pilotGrantRequiresFreshLogin(ctx, handoff)) return blockedPilotAttempt(handoff);
   // A first attempt, or the next one after this grant's own attempt was cancelled or timed
   // out. The superseded row is left exactly as it stands: it keeps its own terminal state
   // and its own selector, so it stays history and can never be revived, authorized or bound.
@@ -394,9 +436,13 @@ export const finish = internalMutation({ args: { bearer: v.string() }, handler: 
 } });
 export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler: async (ctx, args) => {
   const access = await verifiedAccess(ctx, args.bearer);
+  const handoff = await latestAttempt(ctx, access.grant._id);
+  if (handoff) {
+    await handoffGrant(ctx, handoff);
+    if (await pilotGrantRequiresFreshLogin(ctx, handoff)) return blockedPilotAttempt(handoff);
+  }
   const readiness = await linkReadiness(ctx, access.user._id);
   const account = { userId: access.user._id, linkStatus: readiness.linkStatus };
-  const handoff = await latestAttempt(ctx, access.grant._id);
   if (!handoff) {
     const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", access.grant._id)).unique();
     if (!connection) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, readiness) };
@@ -405,7 +451,6 @@ export const hostStatus = internalQuery({ args: { bearer: v.string() }, handler:
     await authenticate(ctx, connectIdentity(args.bearer, connection, access.grant._id), ["agent"], "projects.status");
     return { state: "connected" as const, projectId: connection.projectId, absoluteExpiresAt: connection.absoluteExpiresAt, ...account, next: hostNext({ state: "connected" }, access.user._id, readiness) };
   }
-  await handoffGrant(ctx, handoff);
   if (handoff.state === "completed") {
     const valid = await currentConnection(ctx, await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", handoff.grantId)).unique());
     if (stateOf(handoff) === "connected") await authenticate(ctx, connectIdentity(args.bearer, valid.connection, access.grant._id), ["agent"], "projects.status");
@@ -422,6 +467,7 @@ export const hostCancel = internalMutation({ args: { bearer: v.string() }, handl
   const account = { userId: access.user._id, linkStatus: readiness.linkStatus };
   const handoff = await latestAttempt(ctx, access.grant._id);
   if (!handoff) return { state: "not_started" as const, ...account, next: hostNext({ state: "not_started" }, access.user._id, readiness) };
+  await handoffGrant(ctx, handoff);
   // Classified once: the patch leaves this in-memory document untouched, so the reported
   // state is the pre-patch verdict mapped to cancelled, exactly as before. The same mapped
   // document decides restartability, so the guidance describes the attempt as it now stands
@@ -430,6 +476,7 @@ export const hostCancel = internalMutation({ args: { bearer: v.string() }, handl
   if (current === "pending") await ctx.db.patch(handoff._id, { state: "cancelled" });
   const settled: Doc<"connectHandoffs"> = current === "pending" ? { ...handoff, state: "cancelled" } : handoff;
   const state = stateOf(settled);
+  if (await pilotGrantRequiresFreshLogin(ctx, settled)) return { state, ...pilotLoginRequired(access.user._id) };
   return { state, ...account, next: hostNext(hostStep(state, handoffUrl(settled.id), restartable(settled, access.grant._creationTime)), access.user._id, readiness) };
 } });
 export const confirmStatus = internalMutation({ args: { bearer: v.string() }, handler: async (ctx, args) => {

@@ -21,7 +21,7 @@ export const CONNECT_SCOPE_PURPOSE: Record<string, string> = {
   "coord:approval-request": "Route an exact rule revision to a human for a protected passkey decision, and withdraw that request. Choose this only when routing for a human decision; it can never make the decision.",
 };
 
-export const CONNECT_OFFER_SUMMARY = "Connect offers project read, and adds rule proposal or human approval routing only when that workflow is chosen. It does not offer execution, supervision, artifact, verification or messaging permissions.";
+export const CONNECT_OFFER_SUMMARY = "Connect offers project read, rule proposal and human approval routing. It does not offer execution, supervision, artifact, verification or messaging permissions. The effective project grant includes only the permissions allowed by this OAuth grant, the selected project link and exact project consent.";
 
 /** The exact supported combinations: read alone, read plus one chosen workflow, or
  *  read plus both. Anything else is unsupported and is refused, never clamped.
