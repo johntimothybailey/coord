@@ -250,6 +250,45 @@ test("privileged review and finish require the appointed binding while operator 
   assert.equal(f.table("ownerAppointments").length, 1);
 });
 
+for (const change of ["missing", "retired", "revision", "provenance", "duplicate binding", "duplicate appointment", "disabled owner", "suspended"]) {
+  test(`new intake requires exact current owner authority (${change})`, async () => {
+    const { f, user, teammate, binding, appoint, reviewAction } = await setup();
+    await appoint();
+    const code = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+    const other = f.seed("users", { enabled: true, createdAt: Date.now() }) as Id<"users">;
+    const aliasHandoff = fixtureHandoff(f, teammate, "1");
+    const freshHandoff = fixtureHandoff(f, other, "2");
+    f.currentUser = teammate;
+    const args = { code, submissionId: "accepted" };
+    const accepted = await resultOf(f.call(actions.requestAccess, args));
+    assert.equal(accepted.status, "recorded");
+    assert.deepEqual(await f.call(actions.requestAccess, { ...args, submissionId: "valid_alias" }), accepted);
+    const appointment = f.table("ownerAppointments")[0]!;
+    switch (change) {
+      case "missing": f.rows.delete(binding); break;
+      case "retired": f.patch(binding, { retiredAt: Date.now() }); break;
+      case "revision": f.patch(binding, { revision: 2 }); break;
+      case "provenance": f.patch(binding, { provenance: "verified_provider" }); break;
+      case "duplicate binding": f.seed("ownerPrincipalBindings", f.rows.get(binding)!); break;
+      case "duplicate appointment": f.seed("ownerAppointments", appointment); break;
+      case "disabled owner": f.patch(user, { enabled: false, disabledAt: Date.now() }); break;
+      case "suspended": f.patch(String(appointment._id), { suspendedAt: Date.now() }); break;
+    }
+    const before = structuredClone(f.rows);
+    const unavailable = { status: "unavailable" };
+    assert.deepEqual(await f.call(actions.requestAccess, args), accepted);
+    assert.deepEqual(await f.call(actions.requestAccess, { ...args, handoffId: aliasHandoff.handoffId }), unavailable);
+    for (const handoffId of [undefined, aliasHandoff.handoffId]) {
+      assert.deepEqual(await f.call(actions.requestAccess, { code, submissionId: "new_alias", handoffId }), unavailable);
+    }
+    f.currentUser = other;
+    for (const handoffId of [undefined, freshHandoff.handoffId]) {
+      assert.deepEqual(await f.call(actions.requestAccess, { code, submissionId: "fresh", handoffId }), unavailable);
+    }
+    assert.deepEqual(f.rows, before);
+  });
+}
+
 test("the authorized owner can discover and revoke an older live link after a page of history", async () => {
   const { f, pilot, user, teammate, appoint, reviewAction } = await setup();
   await appoint();
@@ -687,6 +726,117 @@ test("component refuses nonmatching challenge, session, missing UV and revoked k
   assert.equal(f.table("identityLinks")[0]!.revokedAt, undefined);
 });
 
+function fixtureHandoff(f: Fixture, userId: Id<"users">, digit: string, createdAt = Date.now()) {
+  const grant = { userId, kind: "oauth", clientId: "fixture-client", resource: site + "/mcp", scopes: ["coord:read"] };
+  const grantId = f.fake("fixtureGrants", grant);
+  f.patch(grantId, { _creationTime: createdAt });
+  const handoffId = digit.repeat(64);
+  const handoffDocumentId = f.seed("connectHandoffs", { id: handoffId, grantId, userId, clientId: grant.clientId, resource: grant.resource,
+    attempt: 1, grantCreatedAt: createdAt, expiresAt: createdAt + 600_000, absoluteExpiresAt: createdAt + 86_400_000, state: "pending" });
+  return { grantId, userId, handoffId, handoffDocumentId };
+}
+
+function verifiedOrigin(f: Fixture, pilotId: Id<"ownerPilots">, handoff: ReturnType<typeof fixtureHandoff>,
+  basis: Doc<"ownerPilotGrantOrigins">["basis"] = { kind: "workflow" }) {
+  const { deployment, backendId, projectId } = f.rows.get(pilotId)!;
+  return f.seed("ownerPilotGrantOrigins", { pilotId, deployment, backendId, projectId, handoffId: handoff.handoffDocumentId,
+    userId: handoff.userId, grantId: handoff.grantId, attempt: 1, revision: 1, basis });
+}
+
+test("unmarked fresh grants and old markers cannot establish cleanup origin after suspension", async () => {
+  const { f, user, pilot, appoint, reviewAction } = await setup();
+  await appoint();
+  const issued = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn" })));
+  const exact = { linkId: issued.linkId!, generation: issued.generation! };
+  await f.call(actions.finish, await reviewAction({ action: "revoke", ...exact }));
+  f.patch(exact.linkId, { revokedAt: Date.now() - 10 });
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: true });
+  const target = fixtureHandoff(f, user, "a");
+  const control = fixtureHandoff(f, user, "b");
+  const args = { handoffId: target.handoffId, ...exact };
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, args));
+  assert.equal(f.table("ownerPilotHandoffs").length, 0);
+  f.seed("ownerPilotHandoffs", { pilotId: pilot, handoffId: target.handoffId, userId: user, grantId: target.grantId });
+  await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: target.handoffId }));
+  assert.equal(f.table("ownerPilotHandoffs")[0]!.cutoffEvidence, undefined);
+  assert(f.rows.has(target.grantId));
+  assert(f.rows.has(control.grantId));
+  const historical = fixtureHandoff(f, user, "c");
+  f.seed("ownerPilotHandoffs", { pilotId: pilot, handoffId: historical.handoffId, userId: user,
+    grantId: historical.grantId, cleanedAt: 10, cutoffEvidence: "component_revoked" });
+  f.rows.delete(historical.grantId);
+  assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: historical.handoffId }),
+    { status: "cutoff", cleanedAt: 10, evidence: "component_revoked" });
+  assert.equal(f.table("audit").filter(row => row.operation === "ownerLinking.cleanUnboundGrant").length, 0);
+});
+
+test("fresh cleanup requires independent exact origin and the same authorization through revoke", async () => {
+  const { f, user, teammate, pilot, appoint, reviewAction } = await setup();
+  await appoint();
+  const issued = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn" })));
+  const exact = { linkId: issued.linkId!, generation: issued.generation! };
+  await f.call(actions.finish, await reviewAction({ action: "revoke", ...exact }));
+  f.patch(exact.linkId, { revokedAt: Date.now() - 10 });
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: true });
+  const target = fixtureHandoff(f, user, "d");
+  const control = fixtureHandoff(f, user, "e");
+  const args = { handoffId: target.handoffId, ...exact };
+  const clean = { pilotId: pilot, handoffId: target.handoffId };
+  const basis = { kind: "freshRevokedLink" as const, ...exact };
+  const proof = verifiedOrigin(f, pilot, target, basis);
+  const original = structuredClone(f.rows.get(proof)!);
+  const mismatches = { pilotId: "wrong", deployment: "wrong", backendId: "wrong", projectId: "wrong", userId: teammate,
+    grantId: control.grantId, handoffId: control.handoffDocumentId, attempt: 2, retiredAt: Date.now(),
+    basis: { ...basis, generation: exact.generation + 1 } };
+  for (const [field, value] of Object.entries(mismatches)) {
+    f.patch(proof, { [field]: value });
+    await assert.rejects(f.call(actions.recordFreshCleanupHandoff, args), field);
+    assert.equal(f.table("ownerPilotHandoffs").length, 0);
+    f.rows.set(proof, structuredClone(original));
+  }
+  const duplicate = verifiedOrigin(f, pilot, target, basis);
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, args));
+  f.rows.delete(duplicate);
+  f.currentUser = teammate;
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, args));
+  f.currentUser = user;
+  f.patch(pilot, { emergencyReady: false });
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, args));
+  f.patch(pilot, { emergencyReady: true });
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, { ...args, generation: exact.generation + 1 }));
+  assert.deepEqual(await f.call(actions.recordFreshCleanupHandoff, args), { status: "recorded" });
+  const mark = structuredClone(f.table("ownerPilotHandoffs")[0]!);
+  f.rows.delete(proof);
+  const replacement = verifiedOrigin(f, pilot, target, basis);
+  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, args));
+  await assert.rejects(f.call(actions.cleanUnboundGrant, clean));
+  f.rows.delete(replacement);
+  f.rows.set(proof, structuredClone(original));
+  const duplicateAtCleanup = verifiedOrigin(f, pilot, target, basis);
+  await assert.rejects(f.call(actions.cleanUnboundGrant, clean));
+  f.rows.delete(duplicateAtCleanup);
+  f.patch(proof, { basis: { ...basis, kind: "issuedLink" } });
+  await assert.rejects(f.call(actions.cleanUnboundGrant, clean));
+  f.rows.set(proof, structuredClone(original));
+  for (const [field, value] of Object.entries({ ...mismatches, revision: 2 })) {
+    f.patch(proof, { [field]: value });
+    await assert.rejects(f.call(actions.cleanUnboundGrant, clean), field);
+    assert.deepEqual(f.table("ownerPilotHandoffs")[0], mark);
+    f.rows.set(proof, structuredClone(original));
+  }
+  const bound = f.seed("mcpConnections", { grantId: target.grantId });
+  await assert.rejects(f.call(actions.cleanUnboundGrant, clean));
+  f.rows.delete(bound);
+  assert(f.rows.has(target.grantId));
+  const receipt = await f.call(actions.cleanUnboundGrant, clean);
+  assert.equal((receipt as { evidence?: string }).evidence, "component_revoked");
+  f.rows.delete(proof);
+  assert.deepEqual(await f.call(actions.cleanUnboundGrant, clean), receipt);
+  assert(!f.rows.has(target.grantId));
+  assert(f.rows.has(control.grantId));
+  assert.equal(f.table("audit").filter(row => row.operation === "ownerLinking.cleanUnboundGrant").length, 1);
+});
+
 test("successful teammate proof issues one inactive link while exact unbound-grant cleanup leaves control intact", async () => {
   const { f, pilot, user, teammate, appoint, reviewAction } = await setup();
   await appoint();
@@ -722,6 +872,9 @@ test("successful teammate proof issues one inactive link while exact unbound-gra
   assert(!JSON.stringify(f.table("ownerRequestSubmissions")).includes(code));
   await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: "0".repeat(64) }));
   f.hiddenGrant = grantId;
+  await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId }));
+  verifiedOrigin(f, pilot, { grantId, userId: teammate, handoffId, handoffDocumentId: handoffRow },
+    { kind: "issuedLink", linkId: effect.linkId!, generation: effect.generation! });
   const cleaned = await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId });
   assert.equal((cleaned as { evidence?: string }).evidence, "component_revoked");
   assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId }), cleaned);
@@ -733,24 +886,42 @@ test("successful teammate proof issues one inactive link while exact unbound-gra
   assert.equal(f.table("mcpConnections").length, 0);
   f.currentUser = user;
   await f.call(actions.finish, await reviewAction({ action: "revoke", linkId: effect.linkId, generation: effect.generation }));
-  const freshAt = Date.now();
-  const freshId = f.fake("fixtureGrants", { ...grant, _creationTime: freshAt });
-  const fresh = "e".repeat(64);
-  f.seed("connectHandoffs", { id: fresh, grantId: freshId, userId: teammate, clientId: grant.clientId, resource: grant.resource,
-    grantCreatedAt: freshAt, expiresAt: freshAt + 600_000, absoluteExpiresAt: freshAt + 86_400_000, state: "pending" });
-  const freshLink = { handoffId: fresh, linkId: effect.linkId!, generation: effect.generation! };
-  await assert.rejects(f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: fresh }));
-  await assert.rejects(f.call(actions.recordFreshCleanupHandoff, freshLink));
+  const fresh = fixtureHandoff(f, teammate, "e");
+  const freshLink = { handoffId: fresh.handoffId, linkId: effect.linkId!, generation: effect.generation! };
   f.currentUser = teammate;
-  f.patch(pilot, { emergencyReady: false });
   await assert.rejects(f.call(actions.recordFreshCleanupHandoff, freshLink));
-  f.patch(pilot, { emergencyReady: true });
-  await f.call(actions.recordFreshCleanupHandoff, freshLink);
-  f.rows.delete(freshId);
-  assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: fresh }), { status: "unconfirmed" });
-  assert.equal(f.table("ownerPilotHandoffs").find(row => row.handoffId === fresh)?.cutoffEvidence, undefined);
+  assert.equal(f.table("ownerPilotHandoffs").find(row => row.handoffId === fresh.handoffId), undefined);
   assert.equal(f.rows.has(controlId), true);
   assert.equal(f.table("audit").filter(row => row.operation === "ownerLinking.cleanUnboundGrant").length, 1);
+});
+
+test("positively proven prior cleanup survives suspension and sweep while a missing grant stays unconfirmed", async () => {
+  const { f, pilot, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const code = (await resultOf(f.call(actions.finish, await reviewAction({ action: "openEntry" })))).entryCode!;
+  const target = fixtureHandoff(f, teammate, "1");
+  const missingGrant = fixtureHandoff(f, teammate, "2");
+  const control = fixtureHandoff(f, teammate, "3");
+  f.currentUser = teammate;
+  const request = await resultOf(f.call(actions.requestAccess, { code, submissionId: "prior", handoffId: target.handoffId }));
+  await f.call(actions.requestAccess, { code, submissionId: "missing_grant", handoffId: missingGrant.handoffId });
+  verifiedOrigin(f, pilot, target);
+  verifiedOrigin(f, pilot, missingGrant);
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: true });
+  f.patch(request.requestId!, { purgeAt: Date.now() - 1 });
+  for (const row of f.table("ownerRequestSubmissions")) f.patch(String(row._id), { purgeAt: Date.now() - 1 });
+  await f.call(actions.sweep, {});
+  assert.equal(f.table("ownerLinkRequests").length, 0);
+  assert.equal(f.table("ownerRequestSubmissions").length, 0);
+  f.rows.delete(missingGrant.grantId);
+  assert.deepEqual(await f.call(actions.cleanUnboundGrant, { pilotId: pilot, handoffId: missingGrant.handoffId }), { status: "unconfirmed" });
+  assert.equal(f.table("ownerPilotHandoffs").find(row => row.handoffId === missingGrant.handoffId)?.cutoffEvidence, undefined);
+  const args = { pilotId: pilot, handoffId: target.handoffId };
+  const receipt = await f.call(actions.cleanUnboundGrant, args);
+  assert.equal((receipt as { evidence?: string }).evidence, "component_revoked");
+  assert.deepEqual(await f.call(actions.cleanUnboundGrant, args), receipt);
+  assert(!f.rows.has(target.grantId));
+  assert(f.rows.has(control.grantId));
 });
 
 test("request aliases still replay expiry and withdrawal after intake closes, then purge with request metadata", async () => {
