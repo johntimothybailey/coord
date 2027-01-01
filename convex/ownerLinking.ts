@@ -44,7 +44,8 @@ async function pilotById(ctx: Ctx, id: Pilot["_id"]) {
   if (exact?._id !== id) return missing();
   return pilot;
 }
-const appointment = (ctx: Ctx, pilot: Pilot) => ctx.db.query("ownerAppointments").withIndex("by_target", q => q.eq("deployment", pilot.deployment).eq("backendId", pilot.backendId).eq("projectId", pilot.projectId)).unique();
+const appointmentsForTarget = (ctx: Ctx, pilot: Pilot) => ctx.db.query("ownerAppointments").withIndex("by_target", q => q.eq("deployment", pilot.deployment).eq("backendId", pilot.backendId).eq("projectId", pilot.projectId));
+const appointment = (ctx: Ctx, pilot: Pilot) => appointmentsForTarget(ctx, pilot).unique();
 const bindingReview = (binding: Doc<"ownerPrincipalBindings">) => ({
   id: binding._id, revision: binding.revision, issuer: binding.issuer, tenant: binding.tenant, subject: binding.subject,
   provenance: binding.provenance, organizationPerson: binding.organizationPerson ?? null,
@@ -91,13 +92,20 @@ async function exactHandoff(ctx: Ctx, handoffId: string, userId: UserId) {
     return grant.clientId === handoff.clientId && grant.resource === handoff.resource && grant._creationTime === handoff.grantCreatedAt ? handoff : null;
   } catch { return null; }
 }
-async function recordPilotHandoff(ctx: MutationCtx, pilot: Pilot, handoff: Doc<"connectHandoffs">) {
+type CleanupOriginPin = NonNullable<Doc<"ownerPilotHandoffs">["origin"]>;
+async function recordPilotHandoff(ctx: MutationCtx, pilot: Pilot, handoff: Doc<"connectHandoffs">, origin?: CleanupOriginPin) {
   const row = await ctx.db.query("ownerPilotHandoffs").withIndex("by_handoff", q => q.eq("handoffId", handoff.id)).unique();
   if (row) {
-    if (row.pilotId !== pilot._id || row.userId !== handoff.userId || row.grantId !== handoff.grantId || row.cutoffEvidence !== undefined) return missing();
+    if (row.pilotId !== pilot._id || row.userId !== handoff.userId || row.grantId !== handoff.grantId ||
+        row.cutoffEvidence !== undefined || row.cleanedAt !== undefined) return missing();
+    if (origin) {
+      if (row.origin && (row.origin.id !== origin.id || row.origin.digest !== origin.digest)) return missing();
+      if (!row.origin) await ctx.db.patch(row._id, { origin });
+    }
     return;
   }
-  await ctx.db.insert("ownerPilotHandoffs", { pilotId: pilot._id, handoffId: handoff.id, userId: handoff.userId, grantId: handoff.grantId });
+  await ctx.db.insert("ownerPilotHandoffs", { pilotId: pilot._id, handoffId: handoff.id, userId: handoff.userId,
+    grantId: handoff.grantId, ...(origin ? { origin } : {}) });
 }
 async function throttle(ctx: MutationCtx, key: string, limit: number) {
   const row = await ctx.db.query("ownerLinkingLimits").withIndex("by_key", q => q.eq("key", key)).unique();
@@ -231,16 +239,23 @@ export const requestAccess = mutation({
     // Older inactive-candidate rows cannot prove what payload was accepted.
     const legacy = await ctx.db.query("ownerLinkRequests").withIndex("by_submission", q => q.eq("userId", userId).eq("submissionId", args.submissionId)).unique();
     if (legacy) return unavailable;
-    // Returning refusal commits throttling. A caller cannot reset it by provoking a throw.
+    const pilots = await ctx.db.query("ownerPilots").withIndex("by_entry", q => q.eq("entryHash", entryHash)).take(2);
+    if (pilots.length > 1) return unavailable;
+    const pilot = pilots[0];
+    if (pilot) {
+      if (!pilot.intakeEnabled || !pilot.emergencyReady || !live(pilot.entryExpiresAt)) return unavailable;
+      const appointments = await appointmentsForTarget(ctx, pilot).take(2);
+      const appointed = appointments[0];
+      if (appointments.length !== 1 || !appointed || appointed.userId === userId) return unavailable;
+      const ownerUser = await ctx.db.get(appointed.userId);
+      if (!ownerUser?.enabled || ownerUser.disabledAt !== undefined || !await ownerAuthority(ctx, pilot, appointed)) return unavailable;
+    }
+    // Unknown codes still consume the requester budget. A routed intake must prove authority before any write.
     if (!(await throttle(ctx, `owner-request:${userId}`, 15))) return unavailable;
+    if (!pilot) return unavailable;
     const handoff = args.handoffId ? await exactHandoff(ctx, args.handoffId, userId) : null;
     if (args.handoffId && !handoff) return unavailable;
-    const pilot = await ctx.db.query("ownerPilots").withIndex("by_entry", q => q.eq("entryHash", entryHash)).unique();
-    if (!pilot) return unavailable;
     if (!(await throttle(ctx, `owner-entry:${pilot._id}`, 100))) return unavailable;
-    if (!pilot.intakeEnabled || !pilot.emergencyReady || !live(pilot.entryExpiresAt)) return unavailable;
-    const appointed = await appointment(ctx, pilot);
-    if (!appointed || appointed.pilotId !== pilot._id || appointed.suspendedAt !== undefined || appointed.userId === userId) return unavailable;
     const queued = ctx.db.query("ownerLinkRequests").withIndex("by_pending_user", q => q.eq("pilotId", pilot._id).eq("userId", userId).eq("state", "pending").gt("expiresAt", Date.now()));
     const pending = await queued.unique();
     if (pending) {
@@ -638,20 +653,36 @@ export const closePilot = internalMutation({ args: { pilotId: v.id("ownerPilots"
   if (suspending || pilot.setupEnabled || pilot.intakeEnabled || pilot.issueEnabled || pilot.entryHash !== undefined) await audit(ctx, pilot, "deployment_owner", "closePilot", pilot._id);
   return { closed: true, suspended: Boolean(row && (row.suspendedAt !== undefined || args.closeOwnership)) };
 } });
-// A fresh grant created after link revocation has no request/issuance record.
-// Only its authenticated recipient can associate that exact handoff with their
-// revoked pilot link. This records scope for cleanup and creates no authority.
+async function verifiedGrantOrigin(ctx: Ctx, pilot: Pilot, handoff: Handoff) {
+  const rows = await ctx.db.query("ownerPilotGrantOrigins").withIndex("by_handoff", q => q.eq("handoffId", handoff._id)).take(2);
+  const origin = rows[0];
+  if (rows.length !== 1 || !origin || origin.retiredAt !== undefined || !Number.isSafeInteger(origin.revision) || origin.revision < 1 ||
+      origin.pilotId !== pilot._id || origin.deployment !== pilot.deployment || origin.backendId !== pilot.backendId ||
+      origin.projectId !== pilot.projectId || origin.userId !== handoff.userId || origin.grantId !== handoff.grantId ||
+      origin.attempt !== (handoff.attempt ?? 1)) return missing();
+  const { basis } = origin;
+  if (basis.kind !== "workflow") {
+    if (!Number.isSafeInteger(basis.generation) || basis.generation < 1) return missing();
+    const link = await exactIssued(ctx, pilot, basis.linkId, basis.generation);
+    if (link.userId !== handoff.userId || (basis.kind === "freshRevokedLink" &&
+        (link.revokedAt === undefined || handoff.grantCreatedAt < link.revokedAt))) return missing();
+  }
+  return { basis, pin: { id: origin._id, digest: await digest(canonical(origin)) } };
+}
+
+// The browser can pin existing independent evidence for its exact handoff.
 export const recordFreshCleanupHandoff = mutation({ args: { handoffId: v.string(), linkId: v.id("identityLinks"), generation: v.number() }, handler: async (ctx, args) => {
   const user = await sessionUser(ctx);
   const marker = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", args.linkId)).unique();
   if (!marker) return missing();
   const pilot = await pilotById(ctx, marker.pilotId);
   if (!pilot.emergencyReady) return missing();
-  const link = await exactIssued(ctx, pilot, args.linkId, args.generation);
   const handoff = await exactHandoff(ctx, args.handoffId, user._id);
-  if (link.userId !== user._id || link.revokedAt === undefined || !handoff || handoff.grantCreatedAt < link.revokedAt) return missing();
+  if (!handoff) return missing();
   if (await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", handoff.grantId)).unique()) return missing();
-  await recordPilotHandoff(ctx, pilot, handoff);
+  const { basis, pin } = await verifiedGrantOrigin(ctx, pilot, handoff);
+  if (basis.kind !== "freshRevokedLink" || basis.linkId !== args.linkId || basis.generation !== args.generation) return missing();
+  await recordPilotHandoff(ctx, pilot, handoff, pin);
   return { status: "recorded" as const };
 } });
 
@@ -663,18 +694,19 @@ export const cleanUnboundGrant = internalMutation({ args: { pilotId: v.id("owner
   const row = await ctx.db.query("ownerPilotHandoffs").withIndex("by_handoff", q => q.eq("handoffId", args.handoffId)).unique();
   if (!row || row.pilotId !== pilot._id) return missing();
   if (row.cutoffEvidence === "component_revoked" && row.cleanedAt !== undefined) return { status: "cutoff" as const, cleanedAt: row.cleanedAt, evidence: row.cutoffEvidence };
-  if (!pilot.emergencyReady) return missing();
+  if (!pilot.emergencyReady || row.cutoffEvidence !== undefined || row.cleanedAt !== undefined) return missing();
   const handoff = await ctx.db.query("connectHandoffs").withIndex("by_stable_id", q => q.eq("id", row.handoffId)).unique();
   const connection = await ctx.db.query("mcpConnections").withIndex("by_grant", q => q.eq("grantId", row.grantId)).unique();
   if (!handoff || handoff.userId !== row.userId || handoff.grantId !== row.grantId || handoff.state === "completed" || connection) return missing();
-  // The marker was created only after checking the exact grant, and handoff
-  // identity is immutable. The component's exact owner/ID mutation can still
-  // find a grant beyond the newest-200 inventory window.
+  const { pin } = await verifiedGrantOrigin(ctx, pilot, handoff);
+  // An existing pin cannot be superseded. Old unpinned observations need independent evidence.
+  if (row.origin && (row.origin.id !== pin.id || row.origin.digest !== pin.digest)) return missing();
+  // The component's exact owner/ID mutation can find an older grant beyond the inventory window.
   const confirmed = await ctx.runMutation(components.mcp.grants.revoke, { userId: row.userId, grantId: row.grantId });
   if (confirmed !== true) return { status: "unconfirmed" as const };
   const cleanedAt = Date.now();
   const evidence = "component_revoked" as const;
-  await ctx.db.patch(row._id, { cleanedAt, cutoffEvidence: evidence });
+  await ctx.db.patch(row._id, { origin: pin, cleanedAt, cutoffEvidence: evidence });
   await audit(ctx, pilot, "deployment_owner", "cleanUnboundGrant", row._id, evidence);
   return { status: "cutoff" as const, cleanedAt, evidence };
 } });

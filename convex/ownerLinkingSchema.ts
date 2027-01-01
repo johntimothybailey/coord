@@ -62,7 +62,19 @@ export const ownerLinkingTables = {
   }).index("by_link", ["linkId"]).index("by_pilot", ["pilotId"]),
   ownerPilotHandoffs: defineTable({
     pilotId: v.id("ownerPilots"), handoffId: v.string(), userId: v.id("users"), grantId: v.string(),
+    origin: v.optional(v.object({ id: v.id("ownerPilotGrantOrigins"), digest: v.string() })),
     cleanedAt: v.optional(v.number()), cutoffEvidence: v.optional(v.literal("component_revoked")),
+  }).index("by_handoff", ["handoffId"]),
+  // This revision has no writer. An independently qualified authority must supply exact origin.
+  ownerPilotGrantOrigins: defineTable({
+    pilotId: v.id("ownerPilots"), deployment: v.string(), backendId: v.string(), projectId: v.string(),
+    handoffId: v.id("connectHandoffs"), userId: v.id("users"), grantId: v.string(), attempt: v.number(),
+    revision: v.number(), retiredAt: v.optional(v.number()),
+    basis: v.union(
+      v.object({ kind: v.literal("workflow") }),
+      v.object({ kind: v.literal("issuedLink"), linkId: v.id("identityLinks"), generation: v.number() }),
+      v.object({ kind: v.literal("freshRevokedLink"), linkId: v.id("identityLinks"), generation: v.number() }),
+    ),
   }).index("by_handoff", ["handoffId"]),
   ownerHandoffSelections: defineTable({
     pilotId: v.id("ownerPilots"), handoffId: v.id("connectHandoffs"), userId: v.id("users"), grantId: v.string(),
