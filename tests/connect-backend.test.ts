@@ -957,12 +957,14 @@ test("onboarding tool descriptions require the host to relay the user, readiness
   const described = Object.fromEntries(listing.result.tools.map(tool => [tool.name, tool.description]));
   assert.match(described.coord_finish_connect!, /Relay the returned userId, linkStatus, url and next to the user in plain language/);
   assert.match(described.coord_finish_connect!, /needs Activate this project link, is missing, or merely did not appear in the newest hundred recorded links/);
+  assert.match(described.coord_finish_connect!, /pilot_link_permanently_unavailable, relay the fresh login steps/);
   assert.match(described.coord_connect_status!, /installed under a different username sees that mismatch immediately/);
   assert.match(described.coord_cancel_connect!, /Report its returned userId, linkStatus and next/);
   // Cancelling is idempotent and agents reach for it to tidy up, so its description must not
   // leave an agent telling the user their only remedy is another host login.
   assert.match(described.coord_cancel_connect!, /it ends this attempt alone/);
   assert.match(described.coord_cancel_connect!, /receive a new browser link/);
+  assert.match(described.coord_cancel_connect!, /relay its fresh authorization steps/);
 });
 
 // Direct row seeding supplies link volume only: no handler wrote these rows, they confer

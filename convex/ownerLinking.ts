@@ -152,29 +152,52 @@ async function selectForHandoff(ctx: MutationCtx, pilot: Pilot, handoff: Handoff
   await ctx.db.replace(before._id, row);
 }
 
-// The caller has authenticated the pending handoff and its live grant. Another
-// grant for the same account cannot inherit the selected project link.
-export async function pilotHandoffSelection(ctx: Ctx, handoff: Handoff) {
+async function pilotSelectionScope(ctx: Ctx, handoff: Handoff) {
   const selected = await handoffSelection(ctx, handoff.grantId);
   if (!selected) return null;
-  const unavailable = { state: "unavailable" as const };
   const original = await ctx.db.get(selected.handoffId);
   if (!original || selected.userId !== handoff.userId || original.userId !== handoff.userId ||
       original.grantId !== handoff.grantId || original.clientId !== handoff.clientId ||
       original.resource !== handoff.resource || original.grantCreatedAt !== handoff.grantCreatedAt ||
-      original.absoluteExpiresAt !== handoff.absoluteExpiresAt) return unavailable;
+      original.absoluteExpiresAt !== handoff.absoluteExpiresAt) return { invalid: true as const };
+  return { selected, original };
+}
+
+// The caller has authenticated the pending handoff and its live grant. Another
+// grant for the same account cannot inherit the selected project link.
+export async function pilotHandoffSelection(ctx: Ctx, handoff: Handoff) {
+  const scope = await pilotSelectionScope(ctx, handoff);
+  if (!scope) return null;
+  const unavailable = { state: "unavailable" as const };
+  if (scope.invalid) return unavailable;
+  const { selected, original } = scope;
   if (original._id !== handoff._id) {
     if ((original.attempt ?? 1) >= (handoff.attempt ?? 1) ||
         (original.state !== "cancelled" && !(original.state === "pending" && !live(original.expiresAt)))) return unavailable;
     const latest = await ctx.db.query("connectHandoffs").withIndex("by_grant_attempt", q => q.eq("grantId", handoff.grantId)).order("desc").first();
     if (latest?._id !== handoff._id) return unavailable;
   }
+  return pilotSelectionState(ctx, selected, handoff.userId);
+}
+
+// Host replies and terminal browser readback only need the grant-level verdict.
+// Older attempts on that exact grant can see the verdict without seeing a link.
+export async function pilotGrantRequiresFreshLogin(ctx: Ctx, handoff: Handoff) {
+  if (handoff.state === "completed") return false;
+  const scope = await pilotSelectionScope(ctx, handoff);
+  if (!scope || scope.invalid) return false;
+  const status = await pilotSelectionState(ctx, scope.selected, handoff.userId);
+  return "freshGrantRequired" in status;
+}
+
+async function pilotSelectionState(ctx: Ctx, selected: Doc<"ownerHandoffSelections">, userId: UserId) {
+  const unavailable = { state: "unavailable" as const };
   const pilot = await pilotById(ctx, selected.pilotId);
-  const target = await selectionTarget(ctx, selected.target, pilot, handoff.userId);
+  const target = await selectionTarget(ctx, selected.target, pilot, userId);
   if (target.waiting) return { state: "waiting" as const };
   const linkId = target.linkId;
   if (!linkId) return unavailable;
-  const link = await ownLinkView(ctx, linkId, handoff.userId);
+  const link = await ownLinkView(ctx, linkId, userId);
   const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", linkId)).unique();
   if (link?.selectable && link.backendId === pilot.backendId && link.projectId === pilot.projectId &&
       issued?.pilotId === selected.pilotId && issued.generation === link.generation) return { state: "selected" as const, link };

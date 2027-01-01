@@ -49,7 +49,7 @@ const noteOf = (card: Element) => descend(card).find(child => child.className ==
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
-async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; pilotSelection?: () => unknown; restoredHandoff?: string; storage?: Storage; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
+async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; pilotSelection?: () => unknown; restoredHandoff?: string; initialHandoffState?: string; freshGrantRequired?: boolean; storage?: Storage; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
@@ -77,7 +77,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
   // Page rows always carry an explicit selectability verdict; links classify on it alone.
   const link = { linkId: "link", generation: 1, backendId: "backend", projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000, expiresAt: Date.now() + 600_000, active: false, selectable: true };
   const connection = { connectionId: "connection", projectId: "project", absoluteExpiresAt: Date.now() + 600_000, revoked: false, expired: false };
-  let state = "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false, failActivate = false, failRequest = false;
+  let state = options.initialHandoffState ?? "pending", nativeCalls = 0, failPage: Section | null = null, failStatus = false, failActivate = false, failRequest = false;
   // The native prompt is the only step no fixture can perform, so both of its real-world
   // refusals are armable here: one refusal with an exact DOMException-shaped name (consumed
   // once, so the retry after it reaches the authenticator), and one prompt held open until
@@ -144,7 +144,13 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       case "oauthAuthority:revokeConnection": { if (args.connectionId === connection.connectionId) connection.revoked = true; for (const page of options.listing?.connections ?? []) for (const row of page) if (row.connectionId === args.connectionId) row.revoked = true; value = { revoked: true }; break; }
       // failStatus reproduces the live refusal: currentConnection refuses a revoked row, so
       // connect:status stops returning any state for the handoff bound to it.
-      case "connect:status": { if (failStatus) throw new Error("Synthetic refused handoff"); const pilotSelection = options.pilotSelection?.(); value = { state, ...(pilotSelection === undefined ? {} : { pilotSelection }) }; break; }
+      case "connect:status": {
+        if (failStatus) throw new Error("Synthetic refused handoff");
+        const pilotSelection = state === "pending" ? options.pilotSelection?.() : undefined;
+        value = { state, ...(pilotSelection === undefined ? {} : { pilotSelection }),
+          ...(state !== "pending" && options.freshGrantRequired ? { freshGrantRequired: true } : {}) };
+        break;
+      }
       case "connect:review": value = options.review ? await options.review(args) : { state, review: { handoffId: args.handoffId, grantId: "grant", userId, clientId: "client", resource: backend.replace(".cloud", ".site") + "/mcp", grantCreatedAt: Date.now() - 1_000, backendId: "backend", projectId: "project", sourceCredentialId: "agent", linkId: args.linkId, generation: args.generation, scopes: ["coord:read"], absoluteExpiresAt: connection.absoluteExpiresAt }, digest: "d".repeat(64) }; break;
       case "connect:complete": state = "authorized_awaiting_host"; value = { state, projectId: "project", absoluteExpiresAt: connection.absoluteExpiresAt }; break;
       case "connect:cancel": state = "cancelled"; value = { state }; break;
@@ -1295,6 +1301,7 @@ test("an irreversibly unavailable scoped pilot handoff directs the recipient to 
   const f = await browser("?handoff=" + "e".repeat(64), {
     existing: true, listing: { links: [[activeRow("unrelated-legacy")]] },
     pilotSelection: () => ({ state: "unavailable", freshGrantRequired: true }),
+    freshGrantRequired: true,
   });
   try {
     await f.signIn("recipient");
@@ -1306,6 +1313,40 @@ test("an irreversibly unavailable scoped pilot handoff directs the recipient to 
     f.click("cancel");
     await until(() => f.get("cancel").hidden && !f.get("refresh").disabled);
     assert.match(f.get("handoff-note").textContent, /run a fresh host login/);
+  } finally { f.restore(); }
+});
+
+for (const state of ["cancelled", "expired"]) {
+  test(`a restored ${state} handoff uses authoritative fresh-login guidance only for a dead pilot pin`, async () => {
+    for (const freshGrantRequired of [true, false]) {
+      const f = await browser("", { existing: true, restoredHandoff: "a".repeat(64), initialHandoffState: state, freshGrantRequired,
+        listing: { links: [[activeRow("unrelated-legacy")]] } });
+      try {
+        await f.signIn("recipient");
+        const note = f.get("handoff-note").textContent;
+        if (freshGrantRequired) {
+          assert.match(note, /run a fresh host login/);
+          assert.doesNotMatch(note, /while that host login is still live/);
+        } else {
+          assert.match(note, /while that host login is still live/);
+          assert.doesNotMatch(note, /fresh host login/);
+        }
+        assert.equal(f.visible("complete"), false);
+        assert.equal(f.visible("project-choice"), false);
+        assert.equal(f.calls.some(call => call.path === "connect:review"), false);
+      } finally { f.restore(); }
+    }
+  });
+}
+
+test("a terminal review read replaces pending browser guidance if expiry wins the race", async () => {
+  const f = await browser("?handoff=" + "e".repeat(64), { existing: true, listing: { links: [[activeRow("original")]] },
+    review: async () => ({ state: "expired", freshGrantRequired: true, review: null, digest: null }) });
+  try {
+    await f.signIn("recipient");
+    assert.match(f.get("handoff-note").textContent, /run a fresh host login/);
+    assert.equal(f.visible("complete"), false);
+    assert.equal(f.visible("cancel"), false);
   } finally { f.restore(); }
 });
 

@@ -354,13 +354,14 @@ test("the exact pilot request follows only its authenticated handoff and an elig
   const now = Date.now();
   const resource = site + "/mcp";
   const grant = { userId: teammate, kind: "oauth", clientId: "fixture-host", resource, scopes: ["coord:read"] };
-  const createGrant = () => { const id = f.fake("fixtureGrants", grant); f.patch(id, { _creationTime: now }); return id; };
-  const selectedGrant = createGrant(), unrelatedGrant = createGrant();
+  const createGrant = (bearerHash?: string) => { const id = f.fake("fixtureGrants", { ...grant, bearerHash }); f.patch(id, { _creationTime: now }); return id; };
+  const bearer = "fixture-selected";
+  const selectedGrant = createGrant(await digest(bearer)), unrelatedGrant = createGrant();
   const add = (id: string, grantId: string, attempt: number) => {
     f.seed("connectHandoffs", { id, grantId, attempt, userId: teammate, clientId: grant.clientId, resource, originalScopes: grant.scopes,
       grantCreatedAt: now, absoluteExpiresAt: now + 86_400_000, expiresAt: now + 600_000, state: "pending" });
   };
-  const original = "a".repeat(64), otherTab = "b".repeat(64), retry = "c".repeat(64);
+  const original = "a".repeat(64), otherTab = "b".repeat(64);
   add(original, selectedGrant, 1);
   add(otherTab, unrelatedGrant, 1);
   f.seed("projects", { ...f.find("projects", "project"), id: "other-project", backendId: "other-backend" });
@@ -384,16 +385,86 @@ test("the exact pilot request follows only its authenticated handoff and an elig
   const exact = { linkId: link.linkId!, generation: link.generation! };
   await f.call(activateLink, exact);
   await f.call(connect.cancel, { handoffId: original });
-  add(retry, selectedGrant, 2);
+  assert.match((await f.call(connect.hostStatus, { bearer }) as { next: string }).next, /new attempt on this same host login/);
+  const { handoffId: retry } = await f.call(connect.finish, { bearer }) as { handoffId: string };
+  assert.notEqual(retry, original);
   assert.equal((await selection(original)).pilotSelection, undefined);
   assert.equal((await selection(retry)).pilotSelection?.link?.linkId, link.linkId);
   assert.equal((await selection(otherTab)).pilotSelection, undefined);
   await assert.rejects(f.call(connect.review, { handoffId: retry, ...control }));
   await f.call(connect.review, { handoffId: retry, ...exact });
+  f.patch(f.find("connectHandoffs", retry)._id, { expiresAt: Date.now() - 1 });
+  assert.deepEqual(await selection(retry), { state: "expired" });
+  assert.match((await f.call(connect.hostStatus, { bearer }) as { next: string }).next, /new attempt on this same host login/);
+  const { handoffId: afterExpiry } = await f.call(connect.finish, { bearer }) as { handoffId: string };
+  assert.notEqual(afterExpiry, retry);
+  assert.equal((await selection(afterExpiry)).pilotSelection?.link?.linkId, link.linkId);
   await f.call(revokeLink, exact);
-  assert.deepEqual((await selection(retry)).pilotSelection, { state: "unavailable", freshGrantRequired: true });
+  assert.deepEqual((await selection(afterExpiry)).pilotSelection, { state: "unavailable", freshGrantRequired: true });
+  assert.deepEqual(await selection(retry), { state: "expired", freshGrantRequired: true });
+  assert.deepEqual(await selection(original), { state: "cancelled", freshGrantRequired: true });
   assert.equal((await selection(otherTab)).pilotSelection, undefined);
 });
+
+for (const terminal of ["cancelled", "expired"] as const) {
+  test(`a dead pilot pin requires fresh authorization in browser and host after the attempt is ${terminal}`, async () => {
+    const { f, user, teammate, appoint, reviewAction } = await setup();
+    await appoint();
+    const access = async (bearer: string) => {
+      f.fake("fixtureGrants", { userId: user, bearerHash: await digest(bearer), kind: "oauth", clientId: "fixture-host",
+        resource: site + "/mcp", scopes: ["coord:read"] });
+      return { bearer };
+    };
+    const pinned = await access("fixture-pinned");
+    const browserArgs = (await f.call(connect.finish, pinned)) as { handoffId: string };
+    const selector = { handoffId: browserArgs.handoffId };
+    const issued = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn", ...selector })));
+    const exact = { linkId: issued.linkId!, generation: issued.generation! };
+    await f.call(activateLink, exact);
+    const originalAttempt = f.find("connectHandoffs", selector.handoffId);
+    const finish = async (token: { bearer: string }) => await f.call(connect.finish, token) as Result & { handoffId: string; next: string; url?: string };
+    const hostStatus = async (token: { bearer: string }) => await f.call(connect.hostStatus, token) as Result & { next: string; url?: string };
+    const hostCancel = async (token: { bearer: string }) => await f.call(connect.hostCancel, token) as Result & { next: string };
+    const requiresFresh = (result: { next: string; url?: string }, state: string) => {
+      assert.equal((result as Result).state, state);
+      assert.match(result.next, /pilot generation.*cannot be used again/i);
+      assert.match(result.next, /fresh host login/i);
+      assert.doesNotMatch(result.next, /same host login|Authorize this exact project|active project link ready to select/i);
+      assert.equal(result.url, undefined);
+    };
+    await f.call(revokeLink, exact);
+    const replacement = await f.call(installLink, { id: "fixture-legacy-replacement", generation: 2, userId: user, backendId: "backend",
+      projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000,
+      expiresAt: Date.now() + 600_000 }) as { linkId: Id<"identityLinks">; generation: number };
+    await f.call(activateLink, replacement);
+    assert.deepEqual(await f.call(connect.status, selector), { state: "pending", pilotSelection: { state: "unavailable", freshGrantRequired: true } });
+    requiresFresh(await hostStatus(pinned), "pending");
+    requiresFresh(await finish(pinned), "pending");
+    await assert.rejects(f.call(connect.review, { ...selector, ...replacement }));
+    if (terminal === "cancelled") requiresFresh(await hostCancel(pinned), terminal);
+    else f.patch(originalAttempt._id, { expiresAt: Date.now() - 1 });
+    const readback = await f.call(connect.status, selector);
+    assert.deepEqual(readback, { state: terminal, freshGrantRequired: true });
+    const terminalReview = await f.call(connect.review, { ...selector, ...exact });
+    assert.deepEqual(terminalReview, { ...readback as object, review: null, digest: null, offer: null });
+    requiresFresh(await hostStatus(pinned), terminal);
+    requiresFresh(await hostCancel(pinned), terminal);
+    requiresFresh(await finish(pinned), terminal);
+    assert.equal(f.table("connectHandoffs").length, 1, "dead pin must not consume another attempt");
+    f.currentUser = teammate;
+    await assert.rejects(f.call(connect.status, selector));
+    f.currentUser = user;
+    const other = await access("fixture-unrelated");
+    const opened = await finish(other);
+    assert.equal(opened.state, "pending");
+    assert(opened.url);
+    await f.call(connect.review, { handoffId: opened.handoffId, ...replacement });
+    await f.call(connect.cancel, { handoffId: opened.handoffId });
+    assert.match((await hostStatus(other)).next, /new attempt on this same host login/);
+    assert.notEqual((await finish(other)).handoffId, opened.handoffId);
+    assert.equal(f.table("mcpConnections").length, 0);
+  });
+}
 
 test("scoped receipts distinguish pending, abandoned and historical success from current link eligibility", async () => {
   const { f, user, teammate, appoint, reviewAction } = await setup();

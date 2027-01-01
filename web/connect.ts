@@ -423,7 +423,8 @@ export async function startConnect(): Promise<void> {
   const requestSentence = () => requestStep === "actionable" ? "An agent authorization request is open on this page: decide it in step 3 below."
     : requestStep === "settled" ? `The agent authorization request on this page is no longer pending — it reports ${cleanText(requestStatus)} — so step 3 cannot be allowed or denied here.`
     : "The agent authorization request on this page is unavailable or expired, so step 3 cannot be completed here: run a fresh host login to produce a new request.";
-  const handoffSentence = () => handoffState === "pending" ? "A project handoff is open on this page: complete it in step 4 below."
+  const handoffSentence = () => freshGrantRequired ? freshGrantNote
+    : handoffState === "pending" ? "A project handoff is open on this page: complete it in step 4 below."
     : handoffState === "authorized_awaiting_host" ? "Step 4 is authorized on this page and is waiting for your host, so nothing further happens here until that host check runs."
     : handoffState === "connected" ? "Step 4 is complete for this handoff and a real host status read confirmed it."
     : "The project handoff on this page is no longer available, so step 4 cannot be completed with it: start a new attempt in your interactive host chat.";
@@ -769,8 +770,9 @@ export async function startConnect(): Promise<void> {
     // is no longer pending as still awaiting this human's decision.
     if (state !== "pending") {
       handoffState = state; handoffStep = state === "authorized_awaiting_host" || state === "connected" ? "settled" : "unavailable";
+      freshGrantRequired = result.freshGrantRequired === true;
       hideReview(); showPicker(false); show("cancel", false); show("cancel-zone", false);
-      text("handoff-note", stateMessage(state));
+      text("handoff-note", handoffNote(state));
       const [label, tone] = stateBadge(state); badge("handoff-badge", label, tone);
       handoffChrome(state); refreshGuidance(); return;
     }
@@ -822,12 +824,13 @@ export async function startConnect(): Promise<void> {
   // inactive handoff rather than failing the whole refresh or the confirmed disconnect.
   // Returns the authoritative state, or undefined when the read was refused or superseded.
   async function readHandoff(epoch: number): Promise<string | undefined> {
-    if (!flow.handoff) { handoffStep = "absent"; handoffState = undefined; pilotSelection = undefined; return undefined; }
+    if (!flow.handoff) { handoffStep = "absent"; handoffState = undefined; pilotSelection = undefined; freshGrantRequired = false; return undefined; }
     let status: RecordValue;
     try { status = object(await read("connect:status", { handoffId: flow.handoff })); }
     catch {
       if (epoch !== generation) return undefined;
       pilotSelection = null;
+      freshGrantRequired = false;
       handoffStep = "unavailable"; handoffState = undefined;
       show("handoff", true); hideReview(); showPicker(false); show("cancel", false); show("cancel-zone", false);
       reviewFailure = false; note("review-error", ""); show("review", false);
@@ -840,7 +843,8 @@ export async function startConnect(): Promise<void> {
     const exact = scoped && typeof scoped === "object" && (scoped as RecordValue).state === "selected" ? (scoped as RecordValue).link : null;
     const nextPilot = scoped === undefined ? undefined : pilotLink(exact) && exact.selectable && !exact.revoked
       ? { ...exact, inForce: exact.active, expired: false, reason: null, pilotIssued: true } : null;
-    if (state === "pending") freshGrantRequired = !!scoped && typeof scoped === "object" && (scoped as RecordValue).freshGrantRequired === true;
+    freshGrantRequired = status.freshGrantRequired === true ||
+      (state === "pending" && !!scoped && typeof scoped === "object" && (scoped as RecordValue).freshGrantRequired === true);
     text("cancel-warning", freshGrantRequired ? "Cancelling ends this attempt. A fresh host login is required to choose another link."
       : "Ends this pending attempt and its link, which cannot be revived. It does not disconnect any established connection or close this host login grant, which stays usable for a new link.");
     if (state === "pending" && reviewed && (nextPilot === null || (nextPilot && (!nextPilot.active || nextPilot.linkId !== reviewed.linkId ||
