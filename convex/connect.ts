@@ -222,7 +222,7 @@ const CONNECT_START_PROMPT = '"Finish connecting Coord."';
 const freshHostLogin = `Run a fresh host login (codex mcp login or claude mcp login), let it exit back to your shell prompt, then ask ${CONNECT_START_PROMPT} in an interactive host chat session.`;
 function pilotLoginRequired(userId: Doc<"users">["_id"]) {
   return { userId, linkStatus: "pilot_link_permanently_unavailable" as const,
-    next: `This host login is bound to Coord Application user ID ${userId} and tied to a pilot generation that cannot be used again. Once an eligible project link is available, begin fresh authorization. ${freshHostLogin}` };
+    next: `This host login is bound to Coord Application user ID ${userId} and tied to a pilot generation that cannot be used again. Ask the project owner to arrange an eligible link for the intended project before starting fresh authorization. ${freshHostLogin} Review and authorize that exact link in Connect when prompted.` };
 }
 const blockedPilotAttempt = (handoff: Doc<"connectHandoffs">) => ({
   state: stateOf(handoff), handoffId: handoff.id, expiresAt: handoff.expiresAt, ...pilotLoginRequired(handoff.userId),

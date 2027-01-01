@@ -1,7 +1,7 @@
 import { ConvexError, v } from "convex/values";
 import { components } from "./_generated/api.js";
 import { bounded, canonical, digest, fail, stableId } from "./auth.js";
-import { currentGrant, currentLink, installIdentityLink, isOAuth, revokeExactLink, sessionUser } from "./oauthAuthority.js";
+import { currentGrant, currentLink, installIdentityLink, isOAuth, linkLineageRevoked, revokeExactLink, sessionUser } from "./oauthAuthority.js";
 import { ownerAction } from "./ownerLinkingSchema.js";
 import { internalMutation, mutation, query } from "./server.js";
 import type { Doc, MutationCtx, QueryCtx } from "./server.js";
@@ -111,10 +111,12 @@ async function throttle(ctx: MutationCtx, key: string, limit: number) {
 }
 async function ownLinkView(ctx: Ctx, linkId: Doc<"identityLinks">["_id"], userId: UserId) {
   const link = await ctx.db.get(linkId);
-  if (!link || link.userId !== userId) return null;
+  return link?.userId === userId ? linkView(ctx, link) : null;
+}
+async function linkView(ctx: Ctx, link: Doc<"identityLinks">) {
   let selectable = false;
   try { await currentLink(ctx, link, false); selectable = link.active || live(link.activationExpiresAt); } catch { /* history remains useful */ }
-  return { linkId, generation: link.generation, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: link.sourceCredentialId,
+  return { linkId: link._id, generation: link.generation, backendId: link.backendId, projectId: link.projectId, sourceCredentialId: link.sourceCredentialId,
     activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt, scopes: link.scopes, active: link.active,
     revoked: link.revokedAt !== undefined, selectable };
 }
@@ -197,11 +199,15 @@ async function pilotSelectionState(ctx: Ctx, selected: Doc<"ownerHandoffSelectio
   if (target.waiting) return { state: "waiting" as const };
   const linkId = target.linkId;
   if (!linkId) return unavailable;
-  const link = await ownLinkView(ctx, linkId, userId);
+  const stored = await ctx.db.get(linkId);
+  if (stored?.userId !== userId) return { ...unavailable, freshGrantRequired: true as const };
   const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", linkId)).unique();
-  if (link?.selectable && link.backendId === pilot.backendId && link.projectId === pilot.projectId &&
-      issued?.pilotId === selected.pilotId && issued.generation === link.generation) return { state: "selected" as const, link };
-  return !link || link.revoked || !live(link.expiresAt) || (!link.active && !live(link.activationExpiresAt))
+  const exactPilotLink = stored.backendId === pilot.backendId && stored.projectId === pilot.projectId &&
+    issued?.pilotId === selected.pilotId && issued.generation === stored.generation;
+  const link = await linkView(ctx, stored);
+  if (link.selectable && exactPilotLink) return { state: "selected" as const, link };
+  return link.revoked || !live(link.expiresAt) || (!link.active && !live(link.activationExpiresAt)) ||
+    (exactPilotLink && await linkLineageRevoked(ctx, stored))
     ? { ...unavailable, freshGrantRequired: true as const } : unavailable;
 }
 

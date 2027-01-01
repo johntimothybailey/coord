@@ -48,7 +48,7 @@ const signinDefaultNote = "Sign in or create an account with a passkey. No proje
 // handoff is already waiting behind the activation.
 const activateDefaultSub = "An owner installed this exact link for your account. Compare it with the receipt in your own protected terminal, then activate it.";
 const activatePilotSub = "Your project owner issued this exact link for your account. Review the project and generation before activating it.";
-const freshGrantNote = "This host login is tied to a pilot generation that cannot be used again. Once an eligible project link is available, run a fresh host login and ask the host to finish connecting Coord.";
+const freshGrantNote = "This host login is tied to a pilot generation that cannot be used again. Ask the project owner to arrange an eligible link for the intended project before you run a fresh host login. Ask the host to finish connecting Coord, then review and authorize that exact link in Connect.";
 // An activation is taken from a card that can sit far below the fold, so these report what
 // actually happened beside the control that was clicked. Neither claims an outcome the
 // server confirmed: a request that did not answer here may still have completed.

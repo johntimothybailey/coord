@@ -6,11 +6,12 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { getFunctionAddress } from "convex/server";
 import { BackendFixture } from "./backend.fixture.js";
-import { bootstrap, digest } from "../convex/auth.js";
+import { bootstrap, digest, revoke } from "../convex/auth.js";
 import * as connect from "../convex/connect.js";
 import * as actions from "../convex/ownerLinking.js";
-import { activateLink, installLink, revokeConnection, revokeLink } from "../convex/oauthAuthority.js";
+import { activateLink, installLink, revokeConnection, revokeLink, revokeMembership } from "../convex/oauthAuthority.js";
 import { status as projectStatus } from "../convex/projects.js";
+import { CAPABILITIES, CLIENT_VERSION, PROTOCOL_VERSION } from "../src/protocol.js";
 import type { Doc, MutationCtx } from "../convex/server.js";
 
 const site = "https://owner-link-fixture.convex.site";
@@ -385,9 +386,14 @@ test("the exact pilot request follows only its authenticated handoff and an elig
   const exact = { linkId: link.linkId!, generation: link.generation! };
   await f.call(activateLink, exact);
   await f.call(connect.cancel, { handoffId: original });
+  const sourceId = f.find("credentials", "agent")._id;
+  f.patch(sourceId, { lapsedAt: Date.now() });
+  assert.deepEqual(await selection(original), { state: "cancelled" });
   assert.match((await f.call(connect.hostStatus, { bearer }) as { next: string }).next, /new attempt on this same host login/);
   const { handoffId: retry } = await f.call(connect.finish, { bearer }) as { handoffId: string };
   assert.notEqual(retry, original);
+  assert.deepEqual(await selection(retry), { state: "pending", pilotSelection: { state: "unavailable" } });
+  f.patch(sourceId, { lapsedAt: undefined });
   assert.equal((await selection(original)).pilotSelection, undefined);
   assert.equal((await selection(retry)).pilotSelection?.link?.linkId, link.linkId);
   assert.equal((await selection(otherTab)).pilotSelection, undefined);
@@ -406,8 +412,10 @@ test("the exact pilot request follows only its authenticated handoff and an elig
   assert.equal((await selection(otherTab)).pilotSelection, undefined);
 });
 
-for (const terminal of ["cancelled", "expired"] as const) {
-  test(`a dead pilot pin requires fresh authorization in browser and host after the attempt is ${terminal}`, async () => {
+const cutoffCases = (["link", "source", "membership"] as const).flatMap(cutoff =>
+  (["cancelled", "expired"] as const).map(terminal => ({ cutoff, terminal })));
+for (const { cutoff, terminal } of cutoffCases) {
+  test(`a revoked pilot ${cutoff} requires fresh authorization in browser and host after the attempt is ${terminal}`, async () => {
     const { f, user, teammate, appoint, reviewAction } = await setup();
     await appoint();
     const access = async (bearer: string) => {
@@ -428,13 +436,44 @@ for (const terminal of ["cancelled", "expired"] as const) {
     const requiresFresh = (result: { next: string; url?: string }, state: string) => {
       assert.equal((result as Result).state, state);
       assert.match(result.next, /pilot generation.*cannot be used again/i);
+      assert.match(result.next, /ask the project owner to arrange an eligible link.*before/i);
       assert.match(result.next, /fresh host login/i);
       assert.doesNotMatch(result.next, /same host login|Authorize this exact project|active project link ready to select/i);
       assert.equal(result.url, undefined);
     };
-    await f.call(revokeLink, exact);
-    const replacement = await f.call(installLink, { id: "fixture-legacy-replacement", generation: 2, userId: user, backendId: "backend",
-      projectId: "project", sourceCredentialId: "agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000,
+    if (cutoff === "link") await f.call(revokeLink, exact);
+    else {
+      const source = f.find("credentials", "agent");
+      const membershipId = f.table("memberships").find(row => row.linkId === exact.linkId)?._id as Id<"memberships">;
+      assert(membershipId);
+      if (cutoff === "source") {
+        // A tombstone for a different document bearing the same stable ID is no evidence
+        // about the exact document this link references. A lapse is recoverable.
+        const decoy = f.seed("credentials", { ...source, revokedAt: Date.now() });
+        f.patch(source._id, { lapsedAt: Date.now() });
+        assert.deepEqual(await f.call(connect.status, selector), { state: "pending", pilotSelection: { state: "unavailable" } });
+        assert((await finish(pinned)).url);
+        f.rows.delete(decoy);
+        await f.call(revoke, { token: "1".repeat(64), protocolVersion: PROTOCOL_VERSION, clientVersion: CLIENT_VERSION,
+          capabilities: [...CAPABILITIES], backendId: "backend", projectId: "project", requestId: "fixture-cutoff", credentialId: "agent" });
+      } else {
+        // A tombstone on a row with the wrong generation must not become evidence.
+        f.patch(membershipId, { generation: exact.generation + 1, revokedAt: Date.now() });
+        assert.deepEqual(await f.call(connect.status, selector), { state: "pending", pilotSelection: { state: "unavailable" } });
+        assert((await finish(pinned)).url);
+        f.patch(membershipId, { generation: exact.generation, revokedAt: undefined });
+        const duplicate = f.seed("memberships", { ...f.rows.get(membershipId), revokedAt: Date.now() });
+        assert.deepEqual(await f.call(connect.status, selector), { state: "pending", pilotSelection: { state: "unavailable" } });
+        f.rows.delete(duplicate);
+        await f.call(revokeMembership, { membershipId, generation: exact.generation });
+      }
+      assert.equal(f.rows.get(exact.linkId)?.revokedAt, undefined);
+    }
+    f.seed("projects", { ...f.find("projects", "project"), id: "other-project", backendId: "other-backend" });
+    f.seed("credentials", { ...f.find("credentials", "agent"), id: "other-agent", backendId: "other-backend",
+      projectIds: ["other-project"], lapsedAt: undefined, revokedAt: undefined });
+    const replacement = await f.call(installLink, { id: "fixture-legacy-replacement", generation: 1, userId: user, backendId: "other-backend",
+      projectId: "other-project", sourceCredentialId: "other-agent", scopes: ["coord:read"], activationExpiresAt: Date.now() + 60_000,
       expiresAt: Date.now() + 600_000 }) as { linkId: Id<"identityLinks">; generation: number };
     await f.call(activateLink, replacement);
     assert.deepEqual(await f.call(connect.status, selector), { state: "pending", pilotSelection: { state: "unavailable", freshGrantRequired: true } });

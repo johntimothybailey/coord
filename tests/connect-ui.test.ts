@@ -1325,6 +1325,7 @@ for (const state of ["cancelled", "expired"]) {
         await f.signIn("recipient");
         const note = f.get("handoff-note").textContent;
         if (freshGrantRequired) {
+          assert.match(note, /Ask the project owner to arrange an eligible link.*before you run a fresh host login/);
           assert.match(note, /run a fresh host login/);
           assert.doesNotMatch(note, /while that host login is still live/);
         } else {

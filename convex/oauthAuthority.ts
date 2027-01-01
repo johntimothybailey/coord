@@ -25,14 +25,21 @@ export function isOAuth(actor: Doc<"credentials">): boolean {
   if (actor.credentialSource !== "oauth" && (actor.connectionId !== undefined || actor.parentCredentialId !== undefined || actor.oauthScopes !== undefined || actor.absoluteExpiresAt !== undefined)) fail("UNAUTHORIZED", "Incomplete credential origin");
   return actor.credentialSource === "oauth";
 }
+function matchesLinkSource(source: Doc<"credentials">, link: Doc<"identityLinks">) {
+  return source.id === link.sourceCredentialId && source.role === "agent" && source.memberId === link.memberId && !isOAuth(source);
+}
+function matchesLinkMembership(membership: Doc<"memberships">, link: Doc<"identityLinks">) {
+  return membership.generation === link.generation && membership.userId === link.userId && membership.backendId === link.backendId &&
+    membership.projectId === link.projectId && membership.memberId === link.memberId && membership.sourceCredentialId === link.sourceCredentialId;
+}
 export async function currentLink(ctx: AuthorityCtx, link: Doc<"identityLinks"> | null, requireActive = true) {
   if (!link || !Number.isFinite(link.expiresAt) || link.revokedAt !== undefined || link.expiresAt <= Date.now() || (requireActive && !link.active)) fail("UNAUTHORIZED", "Identity link unavailable");
   const user = await ctx.db.get(link.userId);
   const source = await ctx.db.get(link.sourceDocumentId);
   alive(source, link.backendId, link.projectId);
-  if (!user?.enabled || user.disabledAt !== undefined || source.id !== link.sourceCredentialId || source.role !== "agent" || source.memberId !== link.memberId || isOAuth(source)) fail("UNAUTHORIZED", "Identity source unavailable");
+  if (!user?.enabled || user.disabledAt !== undefined || !matchesLinkSource(source, link)) fail("UNAUTHORIZED", "Identity source unavailable");
   const membership = await ctx.db.query("memberships").withIndex("by_link", q => q.eq("linkId", link._id)).unique();
-  if (!membership || !Number.isFinite(membership.expiresAt) || membership.revokedAt !== undefined || membership.expiresAt <= Date.now() || (requireActive && !membership.active) || membership.generation !== link.generation || membership.userId !== link.userId || membership.backendId !== link.backendId || membership.projectId !== link.projectId || membership.memberId !== link.memberId || membership.sourceCredentialId !== source.id) fail("UNAUTHORIZED", "Membership unavailable");
+  if (!membership || !Number.isFinite(membership.expiresAt) || membership.revokedAt !== undefined || membership.expiresAt <= Date.now() || (requireActive && !membership.active) || !matchesLinkMembership(membership, link)) fail("UNAUTHORIZED", "Membership unavailable");
   const project = await ctx.db.query("projects").withIndex("by_stable_id", q => q.eq("id", link.projectId)).unique();
   if (!project || project.backendId !== link.backendId) fail("UNAUTHORIZED", "Project unavailable");
   return { link, source, membership };
@@ -47,8 +54,20 @@ export async function linkSourceUnavailable(ctx: AuthorityCtx, link: Doc<"identi
   if (!source) return true;
   try {
     alive(source, link.backendId, link.projectId);
-    return source.id !== link.sourceCredentialId || source.role !== "agent" || source.memberId !== link.memberId || isOAuth(source);
+    return !matchesLinkSource(source, link);
   } catch { return true; }
+}
+// Guidance only. Require a recorded tombstone on the exact lineage. A lapse,
+// failed read, or a revoked row belonging to a different lineage is insufficient.
+export async function linkLineageRevoked(ctx: AuthorityCtx, link: Doc<"identityLinks">): Promise<boolean> {
+  const source = await ctx.db.get(link.sourceDocumentId);
+  if (source?.revokedAt !== undefined && source.backendId === link.backendId && source.projectIds.includes(link.projectId)) {
+    try { if (matchesLinkSource(source, link)) return true; }
+    catch { /* Invalid credential provenance is not a verified source tombstone. */ }
+  }
+  const memberships = await ctx.db.query("memberships").withIndex("by_link", q => q.eq("linkId", link._id)).take(2);
+  const membership = memberships[0];
+  return memberships.length === 1 && membership?.revokedAt !== undefined && matchesLinkMembership(membership, link);
 }
 export async function currentGrant(ctx: AuthorityCtx, userId: string, grantId: string) {
   // The supported API lists only the newest 200. Missing/failed lookup denies;
