@@ -9,7 +9,7 @@ import { BackendFixture } from "./backend.fixture.js";
 import { bootstrap, digest } from "../convex/auth.js";
 import * as connect from "../convex/connect.js";
 import * as actions from "../convex/ownerLinking.js";
-import { activateLink, installLink, revokeConnection } from "../convex/oauthAuthority.js";
+import { activateLink, installLink, revokeConnection, revokeLink } from "../convex/oauthAuthority.js";
 import { status as projectStatus } from "../convex/projects.js";
 import type { Doc, MutationCtx } from "../convex/server.js";
 
@@ -30,6 +30,11 @@ type Result = {
   eligibility?: string;
 };
 const resultOf = async (promise: Promise<unknown>) => await promise as Result;
+type IssuedPage = { links: Array<{ linkId: Id<"identityLinks">; generation: number; revoked: boolean }>; nextCursor: string | null };
+const dashboard = async (f: Fixture) => await f.call(actions.dashboard, {}) as {
+  owner: IssuedPage | null;
+  pending: Array<{ intentId: string; proofStarted: boolean }>;
+};
 const buffersEqual = (a: unknown, b: unknown) => a instanceof ArrayBuffer && b instanceof ArrayBuffer
   ? Buffer.from(a).equals(Buffer.from(b)) : a === b;
 
@@ -215,6 +220,87 @@ test("witness-required policy refuses solo setup and stale proof", async () => {
   assert.equal(f.table("ownerAppointments").length, 0);
 });
 
+test("privileged review and finish require the appointed binding while operator containment stays available", async () => {
+  const { f, pilot, binding, appoint, reviewAction } = await setup();
+  await appoint();
+  const issued = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn" })));
+  const prepared = await resultOf(f.call(actions.prepare, { pilotId: pilot, action: "openEntry" }));
+  f.patch(binding, { revision: 2 });
+  await assert.rejects(f.call(actions.review, { intentId: prepared.intentId! }));
+  f.patch(binding, { revision: 1 });
+  const revised = await reviewAction({ action: "openEntry" });
+  f.patch(binding, { revision: 2 });
+  assert.equal((await resultOf(f.call(actions.finish, revised))).status, "stale");
+  f.patch(binding, { revision: 1 });
+  const entry = await reviewAction({ action: "openEntry" });
+  const exact = { linkId: issued.linkId!, generation: issued.generation! };
+  const revoke = await reviewAction({ action: "revoke", ...exact });
+  f.patch(binding, { retiredAt: Date.now() });
+  assert.equal((await dashboard(f)).owner, null);
+  await assert.rejects(f.call(actions.prepare, { pilotId: pilot, action: "openEntry" }));
+  assert.equal((await resultOf(f.call(actions.finish, entry))).status, "stale");
+  assert.equal((await resultOf(f.call(actions.finish, revoke))).status, "stale");
+  assert.equal(f.rows.get(pilot)?.entryHash, undefined);
+  assert.equal(f.rows.get(exact.linkId)?.revokedAt, undefined);
+  f.patch(f.find("credentials", "agent")._id, { revokedAt: Date.now() });
+  await f.call(actions.closePilot, { pilotId: pilot, closeOwnership: true });
+  await f.call(revokeLink, exact);
+  assert.equal(typeof f.rows.get(exact.linkId)?.revokedAt, "number");
+  assert.equal(f.table("ownerAppointments").length, 1);
+});
+
+test("the authorized owner can discover and revoke an older live link after a page of history", async () => {
+  const { f, pilot, user, teammate, appoint, reviewAction } = await setup();
+  await appoint();
+  const issued = await resultOf(f.call(actions.finish, await reviewAction({ action: "issueOwn" })));
+  const exact = { linkId: issued.linkId!, generation: issued.generation! };
+  await f.call(activateLink, exact);
+  for (let generation = 2; generation <= 27; generation++) {
+    const linkId = f.seed("identityLinks", { ...f.rows.get(exact.linkId), id: `history-${generation}`, generation, revokedAt: Date.now() }, Date.now() + generation) as Id<"identityLinks">;
+    f.seed("ownerIssuedLinks", { pilotId: pilot, linkId, generation });
+  }
+  const first = (await dashboard(f)).owner!;
+  assert.equal(first.links.length, 25);
+  assert(first.links.every(link => link.revoked));
+  const page = { pilotId: pilot, cursor: first.nextCursor! };
+  f.currentUser = teammate;
+  await assert.rejects(f.call(actions.issuedLinkPage, page));
+  f.currentUser = user;
+  const older = await f.call(actions.issuedLinkPage, page) as IssuedPage;
+  assert.equal(older.nextCursor, null);
+  assert.deepEqual(older.links.filter(link => !link.revoked).map(link => ({ linkId: link.linkId, generation: link.generation })), [exact]);
+  assert.equal((await resultOf(f.call(actions.finish, await reviewAction({ action: "revoke", ...exact })))).status, "committed");
+  assert.equal(typeof f.rows.get(exact.linkId)?.revokedAt, "number");
+});
+
+test("pending lookup and cancellation use the originating session, while committed readback is account-scoped", async () => {
+  const { f, setupIntent, attest, start, reviewAction } = await setup();
+  const intentId = await setupIntent();
+  const attestation = attest(intentId);
+  assert.deepEqual((await dashboard(f)).pending.map(row => [row.intentId, row.proofStarted]), [[intentId, false]]);
+  const response = await start(intentId);
+  const pending = (await dashboard(f)).pending[0]!;
+  assert.deepEqual(pending, { intentId, action: "appoint", proofStarted: true });
+  f.session = "second-session";
+  assert.deepEqual((await dashboard(f)).pending, []);
+  assert.deepEqual(await f.call(actions.receipt, { intentId }), { status: "unavailable" });
+  assert.deepEqual(await f.call(actions.cancel, { intentId }), { status: "unavailable" });
+  assert(f.rows.has(attestation));
+  await assert.rejects(f.call(actions.finish, { intentId, response }));
+  f.session = "session-1";
+  assert.equal((await resultOf(f.call(actions.finish, { intentId, response }))).status, "committed");
+  f.session = "second-session";
+  assert.equal((await resultOf(f.call(actions.cancel, { intentId }))).status, "committed");
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId }))).status, "committed");
+  f.session = "session-1";
+  const decision = await reviewAction({ action: "issueOwn" });
+  assert.equal((await resultOf(f.call(actions.cancel, { intentId: decision.intentId }))).status, "cancelled");
+  assert.equal((await resultOf(f.call(actions.finish, decision))).status, "cancelled");
+  f.session = "second-session";
+  assert.equal((await resultOf(f.call(actions.receipt, { intentId: decision.intentId }))).status, "cancelled");
+  assert.equal(f.table("ownerEffects").length, 1);
+});
+
 test("closing and re-enabling setup retires prior attestations and proofs while a new review can appoint", async () => {
   const { f, pilot, setupIntent, attest, start } = await setup();
   const old = await setupIntent();
@@ -304,6 +390,9 @@ test("the exact pilot request follows only its authenticated handoff and an elig
   assert.equal((await selection(otherTab)).pilotSelection, undefined);
   await assert.rejects(f.call(connect.review, { handoffId: retry, ...control }));
   await f.call(connect.review, { handoffId: retry, ...exact });
+  await f.call(revokeLink, exact);
+  assert.deepEqual((await selection(retry)).pilotSelection, { state: "unavailable", freshGrantRequired: true });
+  assert.equal((await selection(otherTab)).pilotSelection, undefined);
 });
 
 test("scoped receipts distinguish pending, abandoned and historical success from current link eligibility", async () => {

@@ -19,6 +19,7 @@ class Element {
   constructor(readonly tag: string) {}
   append(child: Element) { child.parent?.detach(child); child.parent = this; this.children.push(child); if (this.tag === "select" && !this.value) this.value = child.value; }
   detach(child: Element) { const index = this.children.indexOf(child); if (index >= 0) this.children.splice(index, 1); }
+  remove() { this.parent?.detach(this); this.parent = undefined; }
   // Node.isConnected: true when the root of this node's own tree is in the document. A
   // replaceChildren() on a host therefore disconnects that whole subtree, not just the
   // child it detached, which is exactly what a browser reports and exactly the state a
@@ -48,7 +49,7 @@ const noteOf = (card: Element) => descend(card).find(child => child.className ==
 const tokens = { accessToken: "fixture.access.signature", refreshToken: "private-refresh-canary", refreshTokenExpiresAt: Date.now() + 600_000, userId: "public-user" };
 type Row = Record<string, unknown>;
 type Section = "links" | "connections";
-async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; pilotSelection?: () => unknown; restoredHandoff?: string; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
+async function browser(query = "", options: { existing?: boolean; nativeNull?: boolean; clipboard?: boolean; authRequest?: string; clientName?: string; userId?: string; review?: (args: Record<string, unknown>) => Promise<unknown>; finish?: () => Promise<unknown>; pilot?: (path: string, args: Row) => unknown; pilotSelection?: () => unknown; restoredHandoff?: string; storage?: Storage; listing?: { links?: Row[][]; connections?: Row[][]; malformed?: Section } } = {}) {
   const saved = new Map<string, PropertyDescriptor | undefined>();
   const install = (name: string, value: unknown) => { saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, writable: true, value }); };
   const elements = new Map<string, Element>(), all: Element[] = [], missing: string[] = [];
@@ -70,7 +71,7 @@ async function browser(query = "", options: { existing?: boolean; nativeNull?: b
       open.push(id);
     }
   }
-  const storage = new Storage(), calls: { path: string; args: Record<string, unknown> }[] = [];
+  const storage = options.storage ?? new Storage(), calls: { path: string; args: Record<string, unknown> }[] = [];
   const history: string[] = [], navigation: string[] = [];
   const userId = options.userId ?? "public-user";
   // Page rows always carry an explicit selectability verdict; links classify on it alone.
@@ -1244,6 +1245,123 @@ test("a reloaded unscoped handoff does not default to its only active pilot link
   } finally { f.restore(); }
 });
 
+test("legacy activation restores protected receipt comparison even with the pilot UI disabled", async () => {
+  const f = await browser("", { existing: true });
+  try {
+    await f.signIn("legacy-recipient");
+    assert.equal(f.visible("activate-link"), true);
+    assert.match(f.get("activate-sub").textContent, /Compare it with the receipt in your own protected terminal/);
+    assert.match(content(f.get("links")), /compare this exact generation with the owner receipt in your own protected terminal/);
+    assert.doesNotMatch(f.get("activate-sub").textContent, /Your project owner issued/);
+  } finally { f.restore(); }
+});
+
+for (const survivorIsPilot of [false, true]) {
+  test(`a missing explicit selection requires reselection with a surviving ${survivorIsPilot ? "pilot" : "legacy"} link and a later page`, async () => {
+    const selected = { ...activeRow("selected-pilot"), pilotIssued: true };
+    const survivor = { ...activeRow("survivor"), pilotIssued: survivorIsPilot };
+    const pages: Row[][] = [[selected, survivor]];
+    const f = await browser("?handoff=" + "d".repeat(64), { existing: true, listing: { links: pages } });
+    try {
+      await f.signIn("recipient");
+      const picker = f.get("project-choice");
+      picker.value = selected.linkId;
+      picker.onchange!();
+      await until(() => f.visible("complete") && !f.get("complete").disabled);
+      assert.equal(f.calls.filter(call => call.path === "connect:review").at(-1)?.args.linkId, selected.linkId);
+      const reviewedCount = f.calls.filter(call => call.path === "connect:review").length;
+      pages.splice(0, pages.length, [survivor], [selected]);
+      f.click("refresh");
+      await until(() => f.get("complete").hidden && !f.get("refresh").disabled);
+      assert.equal(picker.value, "");
+      assert(f.visible(picker));
+      assert.match(f.get("handoff-note").textContent, /Choose the exact project link again/);
+      f.click("secondary-toggle");
+      f.click(control(f.get("links"), "Show more project links")!);
+      await until(() => picker.children.some(option => option.value === selected.linkId) && !f.get("refresh").disabled);
+      assert.equal(picker.value, "");
+      assert.equal(f.calls.filter(call => call.path === "connect:review").length, reviewedCount);
+      assert.equal(f.get("complete").hidden, true);
+      picker.value = selected.linkId;
+      picker.onchange!();
+      await until(() => f.visible("complete") && !f.get("complete").disabled);
+      assert.equal(f.calls.filter(call => call.path === "connect:review").at(-1)?.args.linkId, selected.linkId);
+      assert.equal(f.calls.some(call => call.path === "connect:complete"), false);
+    } finally { f.restore(); }
+  });
+}
+
+test("an irreversibly unavailable scoped pilot handoff directs the recipient to a fresh login", async () => {
+  const f = await browser("?handoff=" + "e".repeat(64), {
+    existing: true, listing: { links: [[activeRow("unrelated-legacy")]] },
+    pilotSelection: () => ({ state: "unavailable", freshGrantRequired: true }),
+  });
+  try {
+    await f.signIn("recipient");
+    assert.match(f.get("handoff-note").textContent, /run a fresh host login/);
+    assert.match(f.get("cancel-warning").textContent, /fresh host login is required/);
+    assert.equal(f.visible("project-choice"), false);
+    assert.equal(f.visible("complete"), false);
+    assert.equal(f.calls.some(call => call.path === "connect:review"), false);
+    f.click("cancel");
+    await until(() => f.get("cancel").hidden && !f.get("refresh").disabled);
+    assert.match(f.get("handoff-note").textContent, /run a fresh host login/);
+  } finally { f.restore(); }
+});
+
+test("owner review survives a lost prepare response and reload, then reopens an exact receipt after a lost finish", async () => {
+  const storage = new Storage(), id = "fixture-exact-intent";
+  let pending = false, effects = 0, prepares = 0;
+  const pilot = (path: string, args: Row) => {
+    const reviewed = { status: "review", intentId: id, digest: "d".repeat(64), review: { action: "issueOwn" } };
+    switch (path) {
+      case "ownerLinking:dashboard": return { pending: pending ? [{ intentId: id, action: "issueOwn", proofStarted: false }] : [],
+        owner: { pilotId: "pilot", canIssue: true, requests: [], links: [] } };
+      case "ownerLinking:prepare": prepares++; pending = true; throw new Error("Fixture lost prepare response");
+      case "ownerLinking:review": assert.equal(args.intentId, id); return reviewed;
+      case "ownerLinking:beginProof":
+        assert.equal(args.intentId, id);
+        return { challenge: "AQI", rpId: "connect-ui.convex.site", allowCredentials: [], userVerification: "required" };
+      case "ownerLinking:finish":
+        assert.equal(args.intentId, id);
+        assert(pending);
+        pending = false; effects++;
+        throw new Error("Fixture lost commit response");
+      case "ownerLinking:receipt":
+        assert.equal(args.intentId, id);
+        return { status: effects ? "committed" : "pending", action: "issueOwn" };
+      default: throw new Error("Unexpected fixture request " + path);
+    }
+  };
+  const initial = await browser("?handoff=" + "c".repeat(64), { existing: true, pilot, storage });
+  try {
+    await initial.signIn("owner");
+    initial.click(control(initial.get("owner-linking-body"), "Connect my agent")!);
+    await until(() => !!control(initial.get("owner-linking-body"), "Resume exact review") && !initial.get("refresh").disabled);
+    assert.equal(storage.getItem("coord-connect-owner-receipt"), null);
+  } finally { initial.restore(); }
+  const resumed = await browser("", { existing: true, pilot, storage });
+  try {
+    const panel = resumed.get("owner-linking-body");
+    resumed.click(control(panel, "Resume exact review")!);
+    const review = resumed.get("owner-linking-review");
+    await until(() => !!control(review, "Confirm this exact change with a passkey"));
+    resumed.click(control(review, "Confirm this exact change with a passkey")!);
+    await until(() => resumed.get("owner-linking-status").textContent.includes("Approval outcome uncertain") && !resumed.get("refresh").disabled);
+    assert.equal(storage.getItem("coord-connect-owner-receipt"), id);
+    assert(![...storage.items.values()].some(value => /AQI|clientDataJSON|signature":|"digest"|private-key/.test(value)));
+  } finally { resumed.restore(); }
+  const committed = await browser("", { existing: true, pilot, storage });
+  try {
+    committed.click(control(committed.get("owner-linking-body"), "Check exact receipt")!);
+    await until(() => committed.get("owner-linking-status").textContent.includes("Recorded change") && !committed.get("refresh").disabled);
+    assert.equal(storage.getItem("coord-connect-owner-receipt"), null);
+    assert.equal(prepares, 1);
+    assert.equal(effects, 1);
+    assert.equal(committed.calls.some(call => call.path === "ownerLinking:finish"), false);
+  } finally { committed.restore(); }
+});
+
 test("a lost owner finish response offers scoped cancellation and allows fresh review after readback", async () => {
   let status = "pending", attempts = 0;
   const f = await browser("?handoff=" + "c".repeat(64), {
@@ -1274,6 +1392,32 @@ test("a lost owner finish response offers scoped cancellation and allows fresh r
     await until(() => f.get("owner-linking-status").textContent.includes("Review cancelled") && !control(body, "Cancel unfinished review"));
     f.click(control(body, "Connect my agent")!);
     await until(() => attempts === 2 && !!control(review, "Confirm this exact change with a passkey"));
+  } finally { f.restore(); }
+});
+
+test("the owner inventory loads later pilot links and reviews revocation of the exact older generation", async () => {
+  const f = await browser("", { existing: true, pilot: (path, args) => {
+    switch (path) {
+      case "ownerLinking:dashboard": return { owner: { pilotId: "pilot", projectId: "project", nextCursor: "older",
+        links: Array.from({ length: 25 }, (_, index) => ({ linkId: "revoked-" + index, generation: index + 2, revoked: true })) } };
+      case "ownerLinking:issuedLinkPage":
+        assert.deepEqual(args, { pilotId: "pilot", cursor: "older" });
+        return { nextCursor: null, links: [{ linkId: "oldest-live", generation: 1, revoked: false }] };
+      case "ownerLinking:prepare":
+        assert.deepEqual(args, { pilotId: "pilot", action: "revoke", linkId: "oldest-live", generation: 1 });
+        return { status: "review", intentId: "revoke-oldest", review: { action: "revoke", linkId: "oldest-live" } };
+      default: throw new Error("Unexpected fixture request " + path);
+    }
+  } });
+  try {
+    await f.signIn("owner");
+    const body = f.get("owner-linking-body");
+    assert.equal(control(body, "Review exact revocation"), undefined);
+    f.click(control(body, "Show more pilot links")!);
+    await until(() => !!control(body, "Review exact revocation"));
+    assert.equal(control(body, "Show more pilot links"), undefined);
+    f.click(control(body, "Review exact revocation")!);
+    await until(() => content(f.get("owner-linking-review")).includes("oldest-live"));
   } finally { f.restore(); }
 });
 
@@ -1679,7 +1823,7 @@ test("a pending generation blocking an open handoff promotes step 2 above the fo
     assert.equal(cancelled.get("handoff").className, "focus-card calm");
     assert.equal(cancelled.visible("cancel-zone"), false);
     assert.equal(cancelled.visible("activate-link"), true, "a pending generation is still an action after a cancellation");
-    assert.equal(cancelled.get("activate-sub").textContent, "Your project owner issued this exact link for your account. Review the project and generation before activating it.");
+    assert.equal(cancelled.get("activate-sub").textContent, "An owner installed this exact link for your account. Compare it with the receipt in your own protected terminal, then activate it.");
     assert.equal(cancelled.calls.some(call => call.path === "connect:complete"), false);
   } finally { cancelled.restore(); }
 });

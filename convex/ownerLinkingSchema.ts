@@ -13,7 +13,8 @@ export const ownerLinkingTables = {
   }).index("by_target", ["deployment", "backendId", "projectId"]).index("by_entry", ["entryHash"]),
   ownerAppointments: defineTable({
     pilotId: v.id("ownerPilots"), deployment: v.string(), backendId: v.string(), projectId: v.string(),
-    userId: v.id("users"), bindingId: v.id("ownerPrincipalBindings"), appointedAt: v.number(), suspendedAt: v.optional(v.number()),
+    userId: v.id("users"), bindingId: v.id("ownerPrincipalBindings"), bindingDigest: v.optional(v.string()),
+    appointedAt: v.number(), suspendedAt: v.optional(v.number()),
   }).index("by_target", ["deployment", "backendId", "projectId"]).index("by_user", ["userId"]).index("by_pilot", ["pilotId"]),
   // No caller can populate these trust records on this build. A qualified provider and
   // witness mechanism must produce them, with updates visible at commit.
@@ -49,7 +50,7 @@ export const ownerLinkingTables = {
     challenge: v.optional(v.string()), proofExpiresAt: v.optional(v.number()), expiresAt: v.number(),
     setupEpoch: v.optional(v.number()),
     terminal: v.optional(v.union(v.literal("stale"), v.literal("refused"), v.literal("cancelled"))),
-  }).index("by_expiry", ["expiresAt"]),
+  }).index("by_expiry", ["expiresAt"]).index("by_session_expiry", ["userId", "session", "terminal", "expiresAt"]),
   ownerEffects: defineTable({
     intentId: v.id("ownerIntents"), pilotId: v.id("ownerPilots"), actorId: v.id("users"), action: ownerAction,
     at: v.number(), linkId: v.optional(v.id("identityLinks")), generation: v.optional(v.number()),

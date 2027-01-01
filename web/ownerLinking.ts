@@ -22,6 +22,7 @@ type Hooks = {
 };
 const object = (value: unknown) => value as Row;
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
+const receiptKey = "coord-connect-owner-receipt";
 
 export function ownerLinkingPanel(hooks: Hooks) {
   const panel = document.getElementById("owner-linking")!;
@@ -31,6 +32,13 @@ export function ownerLinkingPanel(hooks: Hooks) {
   let version = 0, operation = 0, busy = false;
   let controller: AbortController | undefined;
   let reviewId: string | undefined, pendingReceipt: string | undefined, submissionId: string | undefined;
+  let savedReceipt = sessionStorage.getItem(receiptKey) ?? undefined;
+  let pending: Row[] = [], recoveryUnavailable = false;
+  const saveReceipt = (id?: string) => {
+    savedReceipt = id;
+    if (id) sessionStorage.setItem(receiptKey, id);
+    else sessionStorage.removeItem(receiptKey);
+  };
   const message = "Outcome unavailable. Refresh the exact request or check its receipt before retrying.";
   const invoke = (fn: (current: () => boolean) => Promise<void>) => {
     if (busy) return;
@@ -72,24 +80,25 @@ export function ownerLinkingPanel(hooks: Hooks) {
     if (!current()) return;
     status.textContent = result.status === "committed" ? "Recorded change: " + hooks.display(result)
       : result.status === "pending" ? "This review is still pending. Cancel it before preparing a new review."
-      : result.status === "unavailable" ? "No review or receipt is retained for this account. Check current access before preparing a new review."
+      : result.status === "unavailable" ? "No review you can resume or receipt is available here. Check current access before preparing a new review."
       : "Review " + String(result.status) + ". Start a fresh review if needed.";
-    if (result.status !== "pending") pendingReceipt = undefined;
+    if (result.status !== "pending") {
+      if (pendingReceipt === id) pendingReceipt = undefined;
+      if (savedReceipt === id) saveReceipt();
+    }
     await hooks.refresh();
   };
-  const pendingControls = (id: string) => {
+  const pendingControls = (id: string, canCancel: boolean) => {
     button(body, "Check exact receipt", () => invoke(async current => {
-      if (pendingReceipt === id) await reconcile(id, current);
+      await reconcile(id, current);
     }));
-    button(body, "Cancel unfinished review", () => invoke(async current => {
-      if (pendingReceipt === id) await reconcile(id, current, true);
-    }));
+    if (canCancel) button(body, "Cancel unfinished review", () => invoke(current => reconcile(id, current, true)));
   };
   const retainPending = (id: string) => {
     pendingReceipt = id;
     reviewId = undefined;
     reviewHost.replaceChildren();
-    pendingControls(id);
+    pendingControls(id, true);
   };
   const renderReview = (answer: Row) => {
     const id = String(answer.intentId);
@@ -114,7 +123,11 @@ export function ownerLinkingPanel(hooks: Hooks) {
         let options: unknown;
         try { options = await hooks.mutate("ownerLinking:beginProof", { intentId: id, digest: String(answer.digest) }); }
         catch {
-          if (current()) status.textContent = "The passkey prompt could not start. Close this review before trying again.";
+          if (current()) {
+            retainPending(id);
+            status.textContent = "The passkey prompt could not start. Check or cancel this review before trying again.";
+            await hooks.refresh();
+          }
           return;
         }
         if (!current()) return;
@@ -142,6 +155,7 @@ export function ownerLinkingPanel(hooks: Hooks) {
         }
         if (!current()) return;
         pendingReceipt = undefined;
+        saveReceipt();
         if (result.status !== "committed") { status.textContent = "Review " + String(result.status) + ". Start a fresh review if needed."; await hooks.refresh(); return; }
         status.textContent = typeof result.entryCode === "string"
           ? "Share this private request-only code with the intended teammate: " + result.entryCode
@@ -158,16 +172,31 @@ export function ownerLinkingPanel(hooks: Hooks) {
     });
   };
   const prepare = (args: Args) => invoke(async current => {
-    if (reviewId || pendingReceipt) { status.textContent = "Close the current review or check the pending receipt first."; return; }
-    const answer = object(await hooks.mutate("ownerLinking:prepare", args));
+    if (reviewId || pendingReceipt || pending.length || savedReceipt || recoveryUnavailable) {
+      status.textContent = "Close the current review or check project access for a pending decision or receipt first.";
+      return;
+    }
+    let answer: Row;
+    try { answer = object(await hooks.mutate("ownerLinking:prepare", args)); }
+    catch {
+      if (current()) {
+        recoveryUnavailable = true;
+        status.textContent = "Review preparation could not be confirmed. Check for an unfinished decision before trying again.";
+        await hooks.refresh();
+      }
+      return;
+    }
     if (!current()) return;
     if (answer.status === "unavailable") { status.textContent = message; return; }
+    saveReceipt(String(answer.intentId));
     renderReview(answer);
   });
   return {
-    reset() {
+    reset(signedOut = false) {
       version++; busy = false; controller?.abort();
       reviewId = undefined; pendingReceipt = undefined; submissionId = undefined;
+      pending = [];
+      if (signedOut) saveReceipt();
       panel.hidden = true; body.replaceChildren(); reviewHost.replaceChildren(); status.textContent = "";
     },
     async load() {
@@ -176,13 +205,16 @@ export function ownerLinkingPanel(hooks: Hooks) {
       try { data = object(await hooks.read("ownerLinking:dashboard")); }
       catch (error) {
         if (token === version) {
+          recoveryUnavailable = true;
           body.replaceChildren();
-          panel.hidden = pendingReceipt === undefined;
-          if (pendingReceipt) pendingControls(pendingReceipt);
+          panel.hidden = savedReceipt === undefined;
+          if (savedReceipt && !reviewId) pendingControls(savedReceipt, false);
         }
         throw error;
       }
       if (token !== version) return;
+      recoveryUnavailable = false;
+      pending = rows(data.pending);
       body.replaceChildren();
       panel.hidden = false;
       const handoff = hooks.handoff();
@@ -221,11 +253,26 @@ export function ownerLinkingPanel(hooks: Hooks) {
           button(body, "Review matched request", () => prepare({ pilotId, action: "issueTeammate", requestId: String(request.requestId), reference: reference.value.trim() }));
           button(body, "Review denial", () => prepare({ pilotId, action: "deny", requestId: String(request.requestId) }));
         }
-        for (const link of rows(owner.links)) {
-          const generation = Number(link.generation);
-          add(body, "Pilot generation " + generation + (link.revoked ? " · revoked" : " · " + String(link.linkId)));
-          if (!link.revoked) button(body, "Review exact revocation", () => prepare({ pilotId, action: "revoke", linkId: String(link.linkId), generation }));
-        }
+        const inventory = add(body, "", "div");
+        const seen = new Set<string>();
+        const renderLinks = (data: Row) => {
+          for (const link of rows(data.links)) {
+            const linkId = String(link.linkId), generation = Number(link.generation);
+            if (seen.has(linkId)) continue;
+            seen.add(linkId);
+            add(inventory, "Pilot generation " + generation + (link.revoked ? " · revoked" : " · " + linkId));
+            if (!link.revoked) button(inventory, "Review exact revocation", () => prepare({ pilotId, action: "revoke", linkId, generation }));
+          }
+          const cursor = data.nextCursor;
+          if (typeof cursor !== "string") return;
+          const more = button(inventory, "Show more pilot links", () => invoke(async current => {
+            const next = object(await hooks.read("ownerLinking:issuedLinkPage", { pilotId, cursor }));
+            if (!current() || !inventory.isConnected) return;
+            more.remove();
+            renderLinks(next);
+          }));
+        };
+        renderLinks(owner);
         for (const receipt of rows(owner.recent)) {
           button(body, "Check " + String(receipt.action) + " receipt · " + new Date(Number(receipt.at)).toISOString(), () => invoke(async current => {
             const result = await readback(String(receipt.intentId));
@@ -236,7 +283,21 @@ export function ownerLinkingPanel(hooks: Hooks) {
         const pilot = input(body, "Approved first-owner setup target", 128);
         button(body, "Prepare first-owner setup", () => prepare({ pilotId: pilot.value.trim(), action: "appoint" }));
       }
-      if (pendingReceipt) pendingControls(pendingReceipt);
+      for (const row of pending) {
+        const id = String(row.intentId);
+        if (id === reviewId) continue;
+        add(body, "Unfinished owner decision · " + String(row.action));
+        if (row.proofStarted) add(body, "Check the exact receipt. If the review is still pending and the prompt is gone, cancel it and start a fresh review.");
+        if (!row.proofStarted && !pendingReceipt && (!savedReceipt || savedReceipt === id)) button(body, "Resume exact review", () => invoke(async current => {
+          if (reviewId || (savedReceipt && savedReceipt !== id)) return;
+          const answer = row.setup ? { ...object(row.setup), status: "control_required", intentId: id }
+            : object(await hooks.read("ownerLinking:review", { intentId: id }));
+          if (current()) { saveReceipt(id); renderReview(answer); }
+        }));
+        pendingControls(id, true);
+      }
+      const unresolved = pendingReceipt ?? savedReceipt;
+      if (unresolved && unresolved !== reviewId && !pending.some(row => row.intentId === unresolved)) pendingControls(unresolved, !!pendingReceipt);
       button(body, "Refresh project access", () => invoke(async () => { await hooks.refresh(); }));
       const links = [...rows(data.own).map(row => row.link), ...rows(data.ownIssued)].filter(pilotLink);
       if (handoff) for (const link of links.filter(row => row.revoked)) {

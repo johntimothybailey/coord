@@ -310,7 +310,9 @@ export const linkPage = query({ args: browseArgs, handler: async (ctx, args) => 
   for (const link of page.page) {
     const state = await linkState(ctx, link);
     const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", link._id)).unique();
-    links.push({ ...linkRow(link, state), selectable: state.selectable, ...(issued ? { pilotIssued: true } : {}) });
+    const pilot = issued?.generation === link.generation ? await ctx.db.get(issued.pilotId) : null;
+    links.push({ ...linkRow(link, state), selectable: state.selectable,
+      ...(pilot?.backendId === link.backendId && pilot.projectId === link.projectId ? { pilotIssued: true } : {}) });
   }
   return { links, complete: page.isDone, nextCursor: page.isDone ? null : page.continueCursor };
 } });

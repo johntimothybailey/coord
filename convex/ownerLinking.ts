@@ -45,10 +45,29 @@ async function pilotById(ctx: Ctx, id: Pilot["_id"]) {
   return pilot;
 }
 const appointment = (ctx: Ctx, pilot: Pilot) => ctx.db.query("ownerAppointments").withIndex("by_target", q => q.eq("deployment", pilot.deployment).eq("backendId", pilot.backendId).eq("projectId", pilot.projectId)).unique();
+const bindingReview = (binding: Doc<"ownerPrincipalBindings">) => ({
+  id: binding._id, revision: binding.revision, issuer: binding.issuer, tenant: binding.tenant, subject: binding.subject,
+  provenance: binding.provenance, organizationPerson: binding.organizationPerson ?? null,
+});
+async function currentBinding(ctx: Ctx, pilot: Pilot, userId: UserId) {
+  const bindings = await ctx.db.query("ownerPrincipalBindings").withIndex("by_user", q => q.eq("pilotId", pilot._id).eq("userId", userId)).take(2);
+  const binding = bindings[0];
+  if (bindings.length !== 1 || !binding || binding.retiredAt !== undefined || !Number.isSafeInteger(binding.revision) || binding.revision < 1 ||
+      !binding.issuer || !binding.tenant || !binding.subject) return null;
+  const principals = await ctx.db.query("ownerPrincipalBindings").withIndex("by_principal", q => q.eq("pilotId", pilot._id).eq("issuer", binding.issuer).eq("tenant", binding.tenant).eq("subject", binding.subject)).take(2);
+  return principals.length === 1 && principals[0]?._id === binding._id ? binding : null;
+}
+async function ownerAuthority(ctx: Ctx, pilot: Pilot, row: Doc<"ownerAppointments">) {
+  if (row.pilotId !== pilot._id || row.suspendedAt !== undefined || !row.bindingDigest) return null;
+  const binding = await currentBinding(ctx, pilot, row.userId);
+  if (!binding || binding._id !== row.bindingId || await digest(canonical(bindingReview(binding))) !== row.bindingDigest) return null;
+  return { appointmentId: row._id, bindingDigest: row.bindingDigest };
+}
 async function owner(ctx: Ctx, pilot: Pilot, userId: UserId) {
   const row = await appointment(ctx, pilot);
-  if (!row || row.pilotId !== pilot._id || row.userId !== userId || row.suspendedAt !== undefined) return missing();
-  return row;
+  const authority = row?.userId === userId && await ownerAuthority(ctx, pilot, row);
+  if (!authority) return missing();
+  return authority;
 }
 async function sourceFor(ctx: Ctx, pilot: Pilot) {
   const project = await ctx.db.query("projects").withIndex("by_stable_id", q => q.eq("id", pilot.projectId)).unique();
@@ -157,7 +176,10 @@ export async function pilotHandoffSelection(ctx: Ctx, handoff: Handoff) {
   if (!linkId) return unavailable;
   const link = await ownLinkView(ctx, linkId, handoff.userId);
   const issued = await ctx.db.query("ownerIssuedLinks").withIndex("by_link", q => q.eq("linkId", linkId)).unique();
-  return link?.selectable && issued?.pilotId === selected.pilotId && issued.generation === link.generation ? { state: "selected" as const, link } : unavailable;
+  if (link?.selectable && link.backendId === pilot.backendId && link.projectId === pilot.projectId &&
+      issued?.pilotId === selected.pilotId && issued.generation === link.generation) return { state: "selected" as const, link };
+  return !link || link.revoked || !live(link.expiresAt) || (!link.active && !live(link.activationExpiresAt))
+    ? { ...unavailable, freshGrantRequired: true as const } : unavailable;
 }
 
 const requestView = (row: Request) => ({ requestId: row._id, state: stateOf(row), expiresAt: row.expiresAt,
@@ -231,18 +253,43 @@ export const requestStatus = query({ args: { requestId: v.id("ownerLinkRequests"
   if (!row || row.userId !== user._id || !live(row.purgeAt)) return missing();
   return { ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, user._id) : null };
 } });
+async function issuedPage(ctx: Ctx, pilot: Pilot, cursor: string | null) {
+  const page = await ctx.db.query("ownerIssuedLinks").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").paginate({ cursor, numItems: maxQueue });
+  const links = await Promise.all(page.page.map(async row => {
+    const link = await ctx.db.get(row.linkId);
+    return link && link.generation === row.generation && link.backendId === pilot.backendId && link.projectId === pilot.projectId
+      ? { linkId: row.linkId, generation: row.generation, active: link.active, revoked: link.revokedAt !== undefined, expiresAt: link.expiresAt }
+      : null;
+  }));
+  return { links: links.filter(link => link !== null), nextCursor: page.isDone ? null : page.continueCursor };
+}
+export const issuedLinkPage = query({ args: { pilotId: v.id("ownerPilots"), cursor: v.string() }, handler: async (ctx, args) => {
+  const { userId } = await browser(ctx);
+  const pilot = await pilotById(ctx, args.pilotId);
+  await owner(ctx, pilot, userId);
+  return issuedPage(ctx, pilot, args.cursor);
+} });
 export const dashboard = query({ args: {}, handler: async ctx => {
-  const userId = (await sessionUser(ctx))._id;
+  const { userId, session } = await browser(ctx);
   const own = await ctx.db.query("ownerLinkRequests").withIndex("by_user", q => q.eq("userId", userId)).order("desc").take(maxQueue);
   const appointments = await ctx.db.query("ownerAppointments").withIndex("by_user", q => q.eq("userId", userId)).take(2);
   const owned = appointments.length === 1 && appointments[0]!.suspendedAt === undefined ? appointments[0] : undefined;
-  const pilot = owned ? await pilotById(ctx, owned.pilotId) : null;
+  const candidate = owned ? await pilotById(ctx, owned.pilotId) : null;
+  const pilot = candidate && owned && await ownerAuthority(ctx, candidate, owned) ? candidate : null;
   const requests = pilot ? await ctx.db.query("ownerLinkRequests").withIndex("by_queue", q => q.eq("pilotId", pilot._id).eq("state", "pending").gt("expiresAt", Date.now())).take(maxQueue) : [];
-  const issued = pilot ? await ctx.db.query("ownerIssuedLinks").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").take(maxQueue) : [];
+  const issued = pilot ? await issuedPage(ctx, pilot, null) : { links: [], nextCursor: null };
+  // Live rows have at most 40 creations per hour under prepare's account limit.
+  const pending = await ctx.db.query("ownerIntents").withIndex("by_session_expiry", q => q.eq("userId", userId).eq("session", session).eq("terminal", undefined).gt("expiresAt", Date.now())).order("desc").take(80);
   const effects = pilot ? await ctx.db.query("ownerEffects").withIndex("by_pilot", q => q.eq("pilotId", pilot._id)).order("desc").take(10) : [];
   return {
     own: await Promise.all(own.filter(row => live(row.purgeAt)).map(async row => ({ ...requestView(row), link: row.linkId ? await ownLinkView(ctx, row.linkId, userId) : null }))),
-    ownIssued: await Promise.all(issued.map(row => ownLinkView(ctx, row.linkId, userId))),
+    ownIssued: await Promise.all(issued.links.map(row => ownLinkView(ctx, row.linkId, userId))),
+    pending: await Promise.all(pending.map(async row => {
+      const proofStarted = row.proofExpiresAt !== undefined;
+      const target = row.action === "appoint" && !proofStarted ? await ctx.db.get(row.pilotId) : null;
+      return { intentId: row._id, action: row.action, proofStarted,
+        ...(target ? { setup: { account: userId, deployment: target.deployment, projectId: target.projectId } } : {}) };
+    })),
     owner: pilot ? { pilotId: pilot._id, projectId: pilot.projectId, canIssue: pilot.issueEnabled && pilot.emergencyReady,
       canOpenEntry: pilot.intakeEnabled && pilot.emergencyReady,
       recent: effects.filter(row => row.actorId === userId).map(row => ({
@@ -252,10 +299,7 @@ export const dashboard = query({ args: {}, handler: async ctx => {
         ...requestView(row), account: await ctx.runQuery(components.authUsername.public.getUsername, { userId: row.userId }),
         accountReference: (await digest(row.userId)).slice(0, 12),
       }))),
-      links: await Promise.all(issued.map(async row => {
-        const link = await ctx.db.get(row.linkId);
-        return { linkId: row.linkId, generation: row.generation, active: link?.active ?? false, revoked: link?.revokedAt !== undefined, expiresAt: link?.expiresAt ?? 0 };
-      })) } : null,
+      ...issued } : null,
   };
 } });
 
@@ -268,19 +312,16 @@ async function mappedControl(ctx: Ctx, pilot: Pilot, intent: Intent) {
   if (!record || record.pilotId !== pilot._id || record.deployment !== pilot.deployment || record.backendId !== pilot.backendId ||
       record.projectId !== pilot.projectId || record.sourceCredentialId !== pilot.sourceCredentialId || !record.controlReceipt ||
       record.policyRevision !== pilot.policyRevision || !live(record.expiresAt) || record.retiredAt !== undefined) return missing();
-  const binding = await ctx.db.query("ownerPrincipalBindings").withIndex("by_user", q => q.eq("pilotId", pilot._id).eq("userId", intent.userId)).unique();
-  if (!binding || binding._id !== record.bindingId || binding.revision !== record.bindingRevision || binding.retiredAt !== undefined ||
+  const binding = await currentBinding(ctx, pilot, intent.userId);
+  if (!binding || binding._id !== record.bindingId || binding.revision !== record.bindingRevision ||
       binding.issuer !== record.issuer || binding.tenant !== record.tenant || binding.subject !== record.subject) return missing();
-  const principal = await ctx.db.query("ownerPrincipalBindings").withIndex("by_principal", q => q.eq("pilotId", pilot._id).eq("issuer", binding.issuer).eq("tenant", binding.tenant).eq("subject", binding.subject)).unique();
-  if (principal?._id !== binding._id) return missing();
   return { record, binding };
 }
 async function appointmentReview(ctx: Ctx, pilot: Pilot, intent: Intent, { record, binding }: SetupEvidence) {
   const { source, project } = await sourceFor(ctx, pilot);
   const action = { role: "owner" as const, neverAppointed: true, source, project, account: intent.userId, deployment: pilot.deployment,
     backendId: pilot.backendId, projectId: pilot.projectId, policy: pilot.policy, policyRevision: pilot.policyRevision,
-    binding: { id: binding._id, revision: binding.revision, issuer: binding.issuer, tenant: binding.tenant, subject: binding.subject,
-      provenance: binding.provenance, organizationPerson: binding.organizationPerson ?? null },
+    binding: bindingReview(binding),
     control: { id: record._id, receipt: record.controlReceipt, expiresAt: record.expiresAt } };
   const witness = record.witness;
   if (pilot.policy === "witness_required") {
@@ -324,7 +365,7 @@ async function plan(ctx: Ctx, intent: Intent) {
     if (!pilot.intakeEnabled || !pilot.emergencyReady) return missing();
     const view = { action: intent.action, projectId: pilot.projectId, expiresAt: intent.termsAt + day,
       effect: "Create a request-only code and retire the previous code. A request grants no access." };
-    return { pilot, tuple: { ...base, owner: appointed._id, policyRevision: pilot.policyRevision,
+    return { pilot, tuple: { ...base, owner: appointed, policyRevision: pilot.policyRevision,
       previousEntry: pilot.entryHash ?? null, view }, view, deadline: intent.expiresAt, entryExpiresAt: view.expiresAt };
   }
   // Revoke reads retained provenance independently of the live source, recipient, and intake.
@@ -335,7 +376,7 @@ async function plan(ctx: Ctx, intent: Intent) {
       generation: link.generation, scopes: link.scopes, activationExpiresAt: link.activationExpiresAt, expiresAt: link.expiresAt,
       sourceCredentialId: link.sourceCredentialId,
       effect: "Cut off all project access derived from this generation" };
-    return { pilot, tuple: { ...base, owner: appointed._id, link, view }, view, deadline: intent.expiresAt, revoke: { linkId: link._id, generation: link.generation } };
+    return { pilot, tuple: { ...base, owner: appointed, link, view }, view, deadline: intent.expiresAt, revoke: { linkId: link._id, generation: link.generation } };
   }
   const request = intent.requestId ? await ctx.db.get(intent.requestId) : null;
   if (intent.action === "deny" || intent.action === "issueTeammate") {
@@ -343,7 +384,7 @@ async function plan(ctx: Ctx, intent: Intent) {
   }
   if (intent.action === "deny" && request) {
     const view = { action: intent.action, projectId: pilot.projectId, account: request.userId, requestId: request._id };
-    return { pilot, tuple: { ...base, owner: appointed._id, request: { id: request._id, revision: request.revision }, view }, view,
+    return { pilot, tuple: { ...base, owner: appointed, request: { id: request._id, revision: request.revision }, view }, view,
       deadline: request.expiresAt, deny: request };
   }
   if (!pilot.issueEnabled || !pilot.emergencyReady || !issueActions.some(action => action === intent.action)) return missing();
@@ -362,7 +403,7 @@ async function plan(ctx: Ctx, intent: Intent) {
     projectId: pilot.projectId, sourceCredentialId: source.id, activationExpiresAt, expiresAt, scopes: ["coord:read"] };
   const view = { ...link, action: intent.action, project, scope: "Project read only", account: recipient, sourceAgent: source.memberId,
     ...(request ? { requestId: request._id, matched: true } : {}) };
-  return { pilot, tuple: { ...base, owner: appointed._id, policyRevision: pilot.policyRevision, project, source, link,
+  return { pilot, tuple: { ...base, owner: appointed, policyRevision: pilot.policyRevision, project, source, link,
     request: request ? { id: request._id, revision: request.revision, referenceHash: intent.referenceHash!, matchedAt: intent.termsAt } : null },
     view, deadline: Math.min(intent.expiresAt, activationExpiresAt, request?.expiresAt ?? Infinity), issue: { link, request } };
 }
@@ -488,7 +529,7 @@ export const finish = mutation({ args: { ...selector, response: assertion }, han
     const { pilot } = reviewed;
     result.appointmentId = await ctx.db.insert("ownerAppointments", {
       pilotId: pilot._id, deployment: pilot.deployment, backendId: pilot.backendId, projectId: pilot.projectId,
-      userId: intent.userId, bindingId: binding._id, appointedAt: Date.now(),
+      userId: intent.userId, bindingId: binding._id, bindingDigest: await digest(canonical(bindingReview(binding))), appointedAt: Date.now(),
     });
     controlReceipt = record.controlReceipt;
     await ctx.db.delete(record._id);
@@ -523,6 +564,7 @@ export const receipt = query({ args: selector, handler: async (ctx, args) => {
     const intent = await ctx.db.get(args.intentId);
     if (intent?.userId !== who.userId) return { status: "unavailable" as const };
     if (intent.terminal) return { status: intent.terminal };
+    if (intent.session !== who.session) return { status: "unavailable" as const };
     if (!live(intent.expiresAt) || (intent.proofExpiresAt !== undefined && !live(intent.proofExpiresAt))) return { status: "stale" as const };
     if (closesWithPilot(intent.action)) {
       const pilot = await pilotById(ctx, intent.pilotId);
@@ -550,6 +592,7 @@ export const cancel = mutation({ args: selector, handler: async (ctx, args) => {
     return { status: effect?.actorId === who.userId ? "committed" as const : "unavailable" as const };
   }
   if (intent.terminal) return { status: intent.terminal };
+  if (intent.session !== who.session) return { status: "unavailable" as const };
   return settleIntent(ctx, intent, "cancelled");
 } });
 
